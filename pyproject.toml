@@ -1,0 +1,25 @@
+[project]
+name = "baro-r-278-dugang-tools"
+version = "1.1.0"
+description = "Scripts that build and check the R-278 Dugang submarine from its base file."
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest", "ruff"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+# Scripts run as `python -I tools/<name>.py` put the repo root on `sys.path`
+# before importing `tools`, so those imports cannot sit at the top.
+ignore = ["E402"]
+
+[tool.ruff.lint.isort]
+force-sort-within-sections = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

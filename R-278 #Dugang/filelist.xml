@@ -1,0 +1,4 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<contentpackage name="R-278 #Dugang" modversion="1.0.0" corepackage="False" gameversion="1.0.8.0">
+  <Submarine file="%ModDir%/R-278 #Dugang.sub" />
+</contentpackage>
