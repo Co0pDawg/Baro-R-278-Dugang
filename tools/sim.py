@@ -1,45 +1,165 @@
-"""Frame-by-frame (60 fps) wiring and power simulator for The Plague Rat.
+"""Frame-by-frame (60 fps) signal, power and water simulator for the R-278 Dugang.
 
-Component semantics are implemented directly from Barotrauma's shared source
-(game version 1.15.38.1), with file:line citations in comments. The netlist is
-always extracted from the submarine XML rather than hand-coded.
+Component semantics follow Barotrauma's shared source (game version 1.15.38.1),
+with file:line citations in comments. The netlist is always read from the
+submarine XML, never hand-coded: which items exist, their saved attributes and
+every wire between them. Physical surroundings (grid load, dock supply, fuel,
+water in a room, who stands at a motion sensor) are scenario inputs.
+
+Simplifications, each named where it is modelled:
+- the grid is the reactor plus the dock supply, resolved before the item
+  updates each frame; the saved-off relay#397 batteries are not modelled;
+- a door toggle never hits its cooldown (the presser is the last user,
+  `Door.cs:865`);
+- water moves between a door's two rooms, or in from the sea through a door
+  with one room, at a fixed rate scaled by how far the door is open.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping
+import copy
 from dataclasses import dataclass, field
 import math
 import random
+import re
+import struct
 import xml.etree.ElementTree as ET
 
 from tools import circuitbox
 
 FPS = 60
 DT = 1.0 / FPS
-MAX_SIGNAL_DEPTH = 32
+MAX_SIGNAL_DEPTH = 64
+# Water through a fully open door, as a fraction of the room per second.
+SEA_FILL_PER_S = 1.0
+ROOM_FLOW_PER_S = 0.5
+# Hull water volume is width x height (`Hull.cs`); pumps move
+# `flow% / 100 * MaxFlow * 60` units a second (`Pump.cs:159-175`).
+PUMP_UNITS_PER_FLOW = 60.0
 
-_SEED_KEYS = frozenset({
-    "reactor1@-309,-31",
-    "dockinghatch@64,481",
-    "switch@-112,-57",
-    "relaycomponent@896,152",
-    "relaycomponent@-335,56",
-    "shuttlebattery@224,568",
-})
+Rect = tuple[int, int, int, int]
 
-_SIM_COMP_TAGS = (
+
+def _f32(value: float) -> float:
+    """Round `value` to the nearest 32-bit float, as C# `float` stores it."""
+    return float(struct.unpack("<f", struct.pack("<f", value))[0])
+
+
+def _parse_float(value: str | None) -> tuple[bool, float]:
+    """Parse an invariant-culture float; return `(False, 0.0)` when it fails.
+
+    C# `float.TryParse` leaves the target at 0 on failure
+    (`ArithmeticComponent.cs:87`, `GreaterComponent.cs:86`).
+    """
+    if value is None:
+        return (False, 0.0)
+    try:
+        parsed = float(value.strip())
+    except ValueError:
+        return (False, 0.0)
+    if math.isnan(parsed):
+        return (True, math.nan)
+    return (True, parsed)
+
+
+def _clamp(val: float, lo: float, hi: float) -> float:
+    """Clamp `val` to `[lo, hi]`."""
+    return max(lo, min(hi, val))
+
+
+def _format_float(value: float) -> str:
+    """Format a float like C# `float.ToString("G", InvariantCulture)`."""
+    value = _f32(value)
+    if value == 0.0:
+        return "0"
+    if float(value).is_integer() and abs(value) < 1e9:
+        return str(int(value))
+    text = f"{value:.9g}"
+    for digits in range(6, 10):
+        candidate = f"{value:.{digits}g}"
+        if _f32(float(candidate)) == value:
+            text = candidate
+            break
+    if "e" in text:
+        mantissa, exp = text.split("e")
+        sign = "-" if exp.startswith("-") else "+"
+        text = f"{mantissa}E{sign}{abs(int(exp)):02d}"
+    return text
+
+
+def _bool_attr(attrs: Mapping[str, str], name: str, default: bool) -> bool:
+    """Read a saved `True`/`False` attribute."""
+    raw = attrs.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() == "true"
+
+
+def _float_attr(attrs: Mapping[str, str], name: str, default: float) -> float:
+    """Read a saved float attribute, falling back to `default`."""
+    ok, val = _parse_float(attrs.get(name))
+    return val if ok and math.isfinite(val) else default
+
+
+def item_key(elem: ET.Element) -> str:
+    """Return the canonical `identifier@x,y` key of an `<Item>`."""
+    return circuitbox.item_key(elem)
+
+
+def _rect_of(elem: ET.Element) -> Rect:
+    """Parse an element's `rect` as integers."""
+    raw = elem.get("rect") or "0,0,0,0"
+    x, y, w, h = (int(float(v)) for v in raw.split(","))
+    return (x, y, w, h)
+
+
+def _center(rect: Rect) -> tuple[float, float]:
+    """Centre of a Barotrauma rect (y grows upward, the rect hangs down from y)."""
+    x, y, w, h = rect
+    return (x + w / 2.0, y - h / 2.0)
+
+
+def _inside(point: tuple[float, float], rect: Rect) -> bool:
+    """Return whether `point` lies in `rect`."""
+    x, y, w, h = rect
+    return x <= point[0] <= x + w and y - h <= point[1] <= y
+
+
+def _overlap(a: Rect, b: Rect) -> bool:
+    """Return whether two rects share any area."""
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    return ax < bx + bw and bx < ax + aw and ay - ah < by and by - bh < ay
+
+
+# ---------------------------------------------------------------------------
+# Netlist extraction
+# ---------------------------------------------------------------------------
+
+# Simulated component tags, in the priority used when an item has several.
+SIM_COMP_TAGS = (
     "Reactor",
     "PowerContainer",
     "DockingPort",
+    "Door",
+    "Pump",
+    "WaterDetector",
+    "MotionSensor",
     "RelayComponent",
+    "PowerTransfer",
     "Controller",
+    "Terminal",
+    "Steering",
+    "RegExFindComponent",
+    "DelayComponent",
     "XorComponent",
     "AndComponent",
     "OrComponent",
     "NotComponent",
     "SignalCheckComponent",
     "GreaterComponent",
+    "EqualsComponent",
     "MemoryComponent",
     "OscillatorComponent",
     "AdderComponent",
@@ -49,227 +169,238 @@ _SIM_COMP_TAGS = (
 )
 
 
-def _parse_float(value: str) -> tuple[bool, float]:
-    """Parse a Barotrauma invariant-culture float; return `(ok, 0.0)` on failure."""
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError):
-        return (False, 0.0)
-    if not math.isfinite(parsed):
-        return (False, 0.0)
-    return (True, parsed)
-
-
-def _clamp(val: float, lo: float, hi: float) -> float:
-    """Clamp `val` to `[lo, hi]`."""
-    return max(lo, min(hi, val))
-
-
-def _round_half_away(val: float) -> int:
-    """Match C# `Math.Round` / integer rounding used on Barotrauma outputs."""
-    return int(math.floor(val + 0.5)) if val >= 0 else int(math.ceil(val - 0.5))
-
-
-def _round_towards_closest(value: float, step: float) -> float:
-    """Round `value` to the nearest multiple of `step` (PowerContainer.cs:105)."""
-    if step <= 0.0:
-        return value
-    return round(value / step) * step
-
-
-def _format_float(value: float) -> str:
-    """Format a float like C# `ToString("G", CultureInfo.InvariantCulture)`."""
-    if abs(value) < 1e-12:
-        value = 0.0
-    if float(value).is_integer():
-        return str(int(value))
-    return f"{value:.7g}"
-
-
-def _item_key(elem: ET.Element) -> str:
-    """Return canonical `identifier@x,y` key for an XML `<Item>`."""
-    idf = elem.get("identifier") or ""
-    parts = [int(float(v)) for v in (elem.get("rect") or "0,0,0,0").split(",")]
-    return f"{idf}@{parts[0]},{parts[1]}"
-
-
 @dataclass(frozen=True)
 class NodeSpec:
-    """Immutable component specification extracted from submarine XML."""
+    """Immutable description of one simulated item, read from the XML."""
 
     item_id: int
     identifier: str
     key: str
     comp_tag: str
     attrs: tuple[tuple[str, str], ...]
+    rect: Rect
+    hull_id: int | None
+    door_hulls: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class HullSpec:
+    """A room: its ID, rect and saved room name."""
+
+    hull_id: int
+    rect: Rect
+    name: str
+    wet: bool
 
 
 @dataclass(frozen=True)
 class Netlist:
-    """Extracted signal netlist ready to instantiate across many RNG seeds."""
+    """Extracted signal netlist, reusable across many shuffled runs."""
 
     specs: tuple[NodeSpec, ...]
-    connections: dict[tuple[int, str], tuple[tuple[int, str], ...]]
-    backup_battery_specs: tuple[NodeSpec, ...] = ()
+    connections: Mapping[tuple[int, str], tuple[tuple[int, str], ...]]
+    hulls: tuple[HullSpec, ...]
+    shore_ports: frozenset[int] = frozenset()
 
 
-def extract_netlist(xml_text: str) -> Netlist:
-    """Extract the simulated component netlist directly from submarine XML text.
+def _signal_order(root: ET.Element) -> dict[tuple[int, str, int, str], int]:
+    """Map each loose signal wire to its index among its source pin's links.
+
+    `Connection.SendSignal` walks a pin's wires in their saved order
+    (`Connection.cs`, `foreach (var wire in wires)`).
+    """
+    ends: dict[str, list[tuple[int, str, int]]] = {}
+    for elem in root:
+        if elem.tag != "Item" or elem.get("ID") is None:
+            continue
+        panel = elem.find("ConnectionPanel")
+        if panel is None:
+            continue
+        iid = int(elem.get("ID") or "0")
+        for pin in panel:
+            if pin.tag not in ("input", "output"):
+                continue
+            for index, link in enumerate(pin.findall("link")):
+                wid = link.get("w")
+                if wid is not None:
+                    ends.setdefault(wid, []).append((iid, pin.get("name") or "", index))
+    order: dict[tuple[int, str, int, str], int] = {}
+    for pair in ends.values():
+        if len(pair) != 2:
+            continue
+        (a, pa, ia), (b, pb, ib) = pair
+        order[(a, pa, b, pb)] = ia
+        order[(b, pb, a, pa)] = ib
+    return order
+
+
+def extract_netlist(
+    xml_text: str,
+    targets: Collection[str] | None = None,
+) -> Netlist:
+    """Extract the simulated components and signal wires from submarine XML.
 
     Args:
         xml_text: Decompressed submarine XML text.
+        targets: Item keys (`identifier@x,y`); only items with a directed signal
+            path to one of them are kept, since nothing else can change what
+            they receive. `None` keeps every item.
 
     Returns:
-        `Netlist` containing all components and signal wires in the power/reactor/
-        shore/backup-battery connected subgraph, plus the backup batteries wired
-        to the backup battery relay's `power_in`.
+        `Netlist` with the kept components in XML document order and their
+        signal connections in each source pin's saved wire order.
     """
-    root = ET.fromstring(xml_text.lstrip("\ufeff"))
+    root = ET.fromstring(xml_text.lstrip("﻿"))
     by_id: dict[int, ET.Element] = {}
-    key_of: dict[int, str] = {}
-    item_order: list[int] = []
-
+    order: list[int] = []
     for elem in root:
-        if elem.tag != "Item":
-            continue
-        raw_id = elem.get("ID")
-        if raw_id is None:
-            continue
-        iid = int(raw_id)
-        by_id[iid] = elem
-        key_of[iid] = _item_key(elem)
-        item_order.append(iid)
+        if elem.tag == "Item" and elem.get("ID") is not None:
+            iid = int(elem.get("ID") or "0")
+            by_id[iid] = elem
+            order.append(iid)
+    hulls = tuple(
+        HullSpec(
+            hull_id=int(elem.get("ID") or "0"),
+            rect=_rect_of(elem),
+            name=elem.get("RoomName") or elem.get("roomname") or "",
+            wet=(elem.get("IsWetRoom") or "False").lower() == "true",
+        )
+        for elem in root
+        if elem.tag == "Hull"
+    )
 
     flat = circuitbox.flatten_graph(root)
+    feeders: dict[int, set[int]] = {}
+    for src, _sp, dst, _dp in flat.signal_edges:
+        feeders.setdefault(dst, set()).add(src)
 
-    # Build undirected signal adjacency (excluding junctionbox buses to unrelated lights/alarms).
-    adj: dict[int, set[int]] = {}
-    edges: list[tuple[int, str, int, str]] = []
-    seen_undirected: set[tuple[tuple[int, str], tuple[int, str]]] = set()
-    for id_a, pin_a, id_b, pin_b in flat.signal_edges:
-        if id_a not in by_id or id_b not in by_id:
-            continue
-        if by_id[id_a].get("identifier") == "junctionbox" or by_id[id_b].get("identifier") == "junctionbox":
-            continue
-        ep_a = (id_a, pin_a)
-        ep_b = (id_b, pin_b)
-        pair = (ep_a, ep_b) if ep_a <= ep_b else (ep_b, ep_a)
-        if pair in seen_undirected:
-            continue
-        seen_undirected.add(pair)
-        adj.setdefault(id_a, set()).add(id_b)
-        adj.setdefault(id_b, set()).add(id_a)
-        edges.append((id_a, pin_a, id_b, pin_b))
+    if targets is None:
+        kept = set(order)
+    else:
+        target_set = set(targets)
+        key_of = {iid: item_key(by_id[iid]) for iid in order}
+        missing = target_set - set(key_of.values())
+        if missing:
+            raise ValueError(f"Target item(s) not in the sub: {sorted(missing)}")
+        kept = set()
+        stack = [iid for iid in order if key_of[iid] in target_set]
+        while stack:
+            cur = stack.pop()
+            if cur in kept:
+                continue
+            kept.add(cur)
+            stack.extend(n for n in feeders.get(cur, ()) if n not in kept)
 
-    # Keep the connected component touching the core reactor/shore/backup/stealth items.
-    reachable: set[int] = set()
-    stack = [iid for iid, k in key_of.items() if k in _SEED_KEYS]
-    while stack:
-        cur = stack.pop()
-        if cur in reachable:
-            continue
-        reachable.add(cur)
-        for nxt in adj.get(cur, ()):
-            if nxt not in reachable:
-                stack.append(nxt)
-
-    # Preserve exact XML document order (Item.cs:1574; MapEntity.cs UpdateAll).
     specs: list[NodeSpec] = []
-    included_ids: set[int] = set()
-    for iid in item_order:
-        if iid not in reachable:
+    sim_ids: set[int] = set()
+    for iid in order:
+        if iid not in kept:
             continue
         elem = by_id[iid]
-        idf = elem.get("identifier") or ""
-        for tag in _SIM_COMP_TAGS:
+        for tag in SIM_COMP_TAGS:
             comp = elem.find(tag)
-            if comp is not None:
-                specs.append(
-                    NodeSpec(
-                        item_id=iid,
-                        identifier=idf,
-                        key=key_of[iid],
-                        comp_tag=tag,
-                        attrs=tuple(sorted(comp.attrib.items())),
-                    )
-                )
-                included_ids.add(iid)
-                break
-
-    # Discover backup batteries wired into the backup battery relay's `power_in`.
-    backup_relay_ids = {
-        iid for iid, k in key_of.items() if k == "relaycomponent@-335,56"
-    }
-    backup_batt_ids: set[int] = set()
-    for (id_a, pin_a), (id_b, pin_b) in flat.power_edges:
-        if id_a in backup_relay_ids and pin_a == "power_in" and pin_b == "power_out":
-            backup_batt_ids.add(id_b)
-        elif id_b in backup_relay_ids and pin_b == "power_in" and pin_a == "power_out":
-            backup_batt_ids.add(id_a)
-
-    backup_battery_specs: list[NodeSpec] = []
-    for iid in sorted(backup_batt_ids):
-        elem = by_id[iid]
-        comp = elem.find("PowerContainer")
-        if comp is not None:
-            backup_battery_specs.append(
+            if comp is None:
+                continue
+            rect = _rect_of(elem)
+            center = _center(rect)
+            hull_id = next(
+                (h.hull_id for h in hulls if _inside(center, h.rect)),
+                None,
+            )
+            door_hulls: tuple[int, ...] = ()
+            if tag == "Door":
+                door_hulls = tuple(h.hull_id for h in hulls if _overlap(rect, h.rect))
+            attrs = dict(comp.attrib)
+            if tag == "Pump":
+                attrs["conditionpercentage"] = elem.get("conditionpercentage") or "100"
+            specs.append(
                 NodeSpec(
                     item_id=iid,
                     identifier=elem.get("identifier") or "",
-                    key=key_of[iid],
-                    comp_tag="PowerContainer",
-                    attrs=tuple(sorted(comp.attrib.items())),
+                    key=item_key(elem),
+                    comp_tag=tag,
+                    attrs=tuple(sorted(attrs.items())),
+                    rect=rect,
+                    hull_id=hull_id,
+                    door_hulls=door_hulls,
                 )
             )
+            sim_ids.add(iid)
+            break
 
-    conn_lists: dict[tuple[int, str], list[tuple[int, str]]] = {}
-    for id_a, pin_a, id_b, pin_b in edges:
-        if id_a in included_ids and id_b in included_ids:
-            conn_lists.setdefault((id_a, pin_a), []).append((id_b, pin_b))
-            conn_lists.setdefault((id_b, pin_b), []).append((id_a, pin_a))
+    wire_order = _signal_order(root)
+    pending: dict[tuple[int, str], list[tuple[int, int, str]]] = {}
+    for src, src_pin, dst, dst_pin in flat.signal_edges:
+        if src in sim_ids and dst in sim_ids:
+            rank = wire_order.get((src, src_pin, dst, dst_pin), 1 << 20)
+            pending.setdefault((src, src_pin), []).append((rank, dst, dst_pin))
+    connections = {
+        k: tuple((d, p) for _r, d, p in sorted(v)) for k, v in pending.items()
+    }
 
-    connections = {k: tuple(v) for k, v in conn_lists.items()}
+    shore_ports = frozenset(
+        a_id
+        if by_id.get(a_id) is not None and by_id[a_id].find("DockingPort") is not None
+        else b_id
+        for (a_id, _pa), (b_id, _pb) in flat.power_edges
+        if (by_id.get(a_id) is not None and by_id[a_id].find("DockingPort") is not None)
+        or (by_id.get(b_id) is not None and by_id[b_id].find("DockingPort") is not None)
+    )
     return Netlist(
         specs=tuple(specs),
         connections=connections,
-        backup_battery_specs=tuple(backup_battery_specs),
+        hulls=hulls,
+        shore_ports=frozenset(p for p in shore_ports if p in sim_ids),
     )
 
 
-class ComponentNode:
-    """Base class for simulated Barotrauma item components."""
+# ---------------------------------------------------------------------------
+# Component nodes
+# ---------------------------------------------------------------------------
+
+
+class Node:
+    """Base class for one simulated item component."""
 
     has_update = True
 
-    def __init__(self, item_id: int, identifier: str, key: str) -> None:
-        """Initialise common node metadata."""
-        self.item_id = item_id
-        self.identifier = identifier
-        self.key = key
-        self.is_active = True
+    def __init__(self, spec: NodeSpec) -> None:
+        """Initialise the common metadata from a `NodeSpec`."""
+        self.spec = spec
+        self.item_id = spec.item_id
+        self.key = spec.key
+        self.attrs = dict(spec.attrs)
+        self.received: list[tuple[float, str, str]] = []
+        self.record = False
 
-    def update(self, dt: float, sim: Simulator) -> None:
-        """Advance one simulation frame (`dt` seconds)."""
+    def update(self, sim: Simulator) -> None:
+        """Advance one frame."""
 
-    def receive_signal(self, pin: str, value: str, sim: Simulator) -> None:
-        """Handle an incoming signal on `pin`."""
+    def receive(self, pin: str, value: str, sim: Simulator) -> None:
+        """Handle a signal arriving on `pin`."""
+
+    def deliver(self, pin: str, value: str, sim: Simulator) -> None:
+        """Record (when asked) and handle an incoming signal."""
+        if self.record:
+            self.received.append((sim.total_time, pin, value))
+        self.receive(pin, value, sim)
 
 
-class MemoryNode(ComponentNode):
-    """MemoryComponent (MemoryComponent.cs:44-77)."""
+class MemoryNode(Node):
+    """MemoryComponent: sends its value every frame (`MemoryComponent.cs:44-77`)."""
 
-    def __init__(self, item_id: int, identifier: str, key: str, attrs: dict[str, str]) -> None:
-        """Initialise memory value and writeability from XML."""
-        super().__init__(item_id, identifier, key)
-        self.value = attrs.get("Value", "")
-        self.writeable = attrs.get("Writeable", "True").lower() == "true"
+    def __init__(self, spec: NodeSpec) -> None:
+        """Read `Value` and `Writeable`."""
+        super().__init__(spec)
+        self.value = self.attrs.get("Value", "")
+        self.writeable = _bool_attr(self.attrs, "Writeable", True)
 
-    def update(self, dt: float, sim: Simulator) -> None:
-        """Continuously emit stored Value every frame (MemoryComponent.cs:50-53)."""
-        sim.send_signal(self.item_id, "signal_out", self.value)
+    def update(self, sim: Simulator) -> None:
+        """Send the stored value (`MemoryComponent.cs:50-53`)."""
+        sim.send(self.item_id, "signal_out", self.value)
 
-    def receive_signal(self, pin: str, value: str, sim: Simulator) -> None:
-        """Store incoming signal if writeable, or lock/unlock (MemoryComponent.cs:57-77)."""
+    def receive(self, pin: str, value: str, sim: Simulator) -> None:
+        """Store or lock (`MemoryComponent.cs:57-77`)."""
         if pin == "signal_in":
             if self.writeable:
                 self.value = value
@@ -277,293 +408,279 @@ class MemoryNode(ComponentNode):
             self.writeable = value == "1"
 
 
-class OscillatorNode(ComponentNode):
-    """OscillatorComponent (OscillatorComponent.cs:50-113)."""
+class OscillatorNode(Node):
+    """OscillatorComponent (`OscillatorComponent.cs:50-113`)."""
 
-    def __init__(self, item_id: int, identifier: str, key: str, attrs: dict[str, str]) -> None:
-        """Initialise wave type and frequency from XML."""
-        super().__init__(item_id, identifier, key)
-        self.output_type = attrs.get("OutputType", "Pulse")
-        _, freq = _parse_float(attrs.get("Frequency", "1"))
-        self.frequency = _clamp(freq, 0.0, 240.0)
+    def __init__(self, spec: NodeSpec) -> None:
+        """Read the wave type and frequency."""
+        super().__init__(spec)
+        self.output_type = self.attrs.get("OutputType", "Pulse")
+        self.frequency = _clamp(_float_attr(self.attrs, "Frequency", 1.0), 0.0, 240.0)
         self.phase = 0.0
 
-    def update(self, dt: float, sim: Simulator) -> None:
-        """Advance oscillator phase and emit pulses/waves (OscillatorComponent.cs:56-89)."""
+    def update(self, sim: Simulator) -> None:
+        """Advance the phase and send pulses or a square wave."""
         if self.output_type == "Pulse":
             if self.frequency <= 0.0:
                 return
-            self.phase += dt
+            self.phase += DT
             interval = 1.0 / self.frequency
             while self.phase >= interval:
-                sim.send_signal(self.item_id, "signal_out", "1")
+                sim.send(self.item_id, "signal_out", "1")
                 self.phase -= interval
         elif self.output_type == "Square":
-            self.phase = (self.phase + dt * self.frequency) % 1.0
-            sim.send_signal(self.item_id, "signal_out", "0" if self.phase < 0.5 else "1")
-
-    def receive_signal(self, pin: str, value: str, sim: Simulator) -> None:
-        """Update frequency or wave type (OscillatorComponent.cs:91-113)."""
-        if pin in ("set_frequency", "frequency_in"):
-            ok, new_freq = _parse_float(value)
-            if ok:
-                self.frequency = _clamp(new_freq, 0.0, 240.0)
-        elif pin in ("set_outputtype", "set_wavetype"):
-            self.output_type = value
+            self.phase = (self.phase + DT * self.frequency) % 1.0
+            sim.send(self.item_id, "signal_out", "0" if self.phase < 0.5 else "1")
 
 
-class BooleanOperatorNode(ComponentNode):
-    """And/Or/XorComponent (BooleanOperatorComponent.cs:77-135)."""
+class BooleanNode(Node):
+    """And/Or/Xor (`BooleanOperatorComponent.cs:77-135`); "0" inputs are ignored."""
 
-    def __init__(
-        self,
-        item_id: int,
-        identifier: str,
-        key: str,
-        attrs: dict[str, str],
-        op: str,
-    ) -> None:
-        """Initialise boolean gate attributes and freshness timers."""
-        super().__init__(item_id, identifier, key)
+    def __init__(self, spec: NodeSpec, op: str) -> None:
+        """Read the gate's outputs and time frame."""
+        super().__init__(spec)
         self.op = op
-        _, tf = _parse_float(attrs.get("TimeFrame", "0"))
-        self.time_frame = max(0.0, tf)
-        self.output = attrs.get("Output", "1")
-        self.false_output = attrs.get("FalseOutput", "0")
-        # BooleanOperatorComponent.cs:80
-        init_age = max(self.time_frame * 2.0, 0.1)
-        self.time_since_received = [init_age, init_age]
+        self.time_frame = max(0.0, _float_attr(self.attrs, "TimeFrame", 0.0))
+        self.output = self.attrs.get("Output", "1")
+        self.false_output = self.attrs.get("FalseOutput", "0")
+        init = max(self.time_frame * 2.0, 0.1)
+        self.since = [init, init]
         self.last_output = ""
 
-    def _eval(self, num_true: int) -> bool:
-        """Evaluate gate truth table (AndComponent.cs:8, XorComponent.cs:8)."""
-        if self.op == "and":
-            return num_true >= 2
-        if self.op == "xor":
-            return num_true == 1
-        return num_true >= 1
-
-    def update(self, dt: float, sim: Simulator) -> None:
-        """Count fresh non-zero inputs and emit Output/FalseOutput (BooleanOperatorComponent.cs:86-110)."""
+    def update(self, sim: Simulator) -> None:
+        """Count fresh inputs and send Output or FalseOutput."""
         received = 0
-        all_timed_out = True
-        for i in range(2):
-            if self.time_since_received[i] <= self.time_frame:
-                all_timed_out = False
+        for i in (0, 1):
+            if self.since[i] <= self.time_frame:
                 received += 1
-            self.time_since_received[i] += dt
-        state = self._eval(received)
-        sig_out = self.output if state else self.false_output
-        self.last_output = sig_out
-        if not sig_out:
-            if not state and all_timed_out:
-                self.is_active = False
-            return
-        sim.send_signal(self.item_id, "signal_out", sig_out)
+            self.since[i] += DT
+        if self.op == "and":
+            state = received >= 2
+        elif self.op == "xor":
+            state = received == 1
+        else:
+            state = received >= 1
+        out = self.output if state else self.false_output
+        self.last_output = out
+        if out:
+            sim.send(self.item_id, "signal_out", out)
 
-    def receive_signal(self, pin: str, value: str, sim: Simulator) -> None:
-        """Ignore '0' inputs; mark non-zero input fresh (BooleanOperatorComponent.cs:112-135)."""
+    def receive(self, pin: str, value: str, sim: Simulator) -> None:
+        """Mark a non-"0" input fresh (`BooleanOperatorComponent.cs:112-135`)."""
         if pin == "signal_in1":
-            if value == "0":
-                return
-            self.time_since_received[0] = 0.0
-            self.is_active = True
+            if value != "0":
+                self.since[0] = 0.0
         elif pin == "signal_in2":
-            if value == "0":
-                return
-            self.time_since_received[1] = 0.0
-            self.is_active = True
+            if value != "0":
+                self.since[1] = 0.0
         elif pin == "set_output":
             self.output = value
         elif pin == "set_falseoutput":
             self.false_output = value
 
 
-class ArithmeticNode(ComponentNode):
-    """Adder/Subtract/Multiply/DivideComponent (ArithmeticComponent.cs:52-99)."""
+class ArithmeticNode(Node):
+    """Adder/Subtract/Multiply/Divide (`ArithmeticComponent.cs:59-99`)."""
 
-    def __init__(
-        self,
-        item_id: int,
-        identifier: str,
-        key: str,
-        attrs: dict[str, str],
-        op: str,
-    ) -> None:
-        """Initialise arithmetic operator, clamps, and freshness timers."""
-        super().__init__(item_id, identifier, key)
+    def __init__(self, spec: NodeSpec, op: str) -> None:
+        """Read the clamps and time frame."""
+        super().__init__(spec)
         self.op = op
-        _, tf = _parse_float(attrs.get("TimeFrame", "0"))
-        self.time_frame = max(0.0, tf)
-        _, cmin = _parse_float(attrs.get("ClampMin", "-999999"))
-        _, cmax = _parse_float(attrs.get("ClampMax", "999999"))
-        self.clamp_min = cmin
-        self.clamp_max = cmax
-        # ArithmeticComponent.cs:55-56
-        init_age = max(self.time_frame * 2.0, 0.1)
-        self.time_since_received = [init_age, init_age]
-        self.received_signal = [0.0, 0.0]
-        self.is_active = False
-        self.last_output: float | None = None
+        self.time_frame = max(0.0, _float_attr(self.attrs, "TimeFrame", 0.0))
+        self.clamp_min = _float_attr(self.attrs, "ClampMin", -999999.0)
+        self.clamp_max = _float_attr(self.attrs, "ClampMax", 999999.0)
+        init = max(self.time_frame * 2.0, 0.1)
+        self.since = [init, init]
+        self.values = [0.0, 0.0]
+        self.sent: list[str] = []
 
-    def _calculate(self, s1: float, s2: float) -> float:
-        """Perform the binary operation (Adder/Subtract/Multiply/DivideComponent.cs:12-16)."""
+    def _calc(self) -> float:
+        """Apply the operator (`DivideComponent.cs:12-16`: x/~0 is NaN)."""
+        a, b = _f32(self.values[0]), _f32(self.values[1])
         if self.op == "add":
-            return s1 + s2
+            return a + b
         if self.op == "sub":
-            return s1 - s2
+            return a - b
         if self.op == "mul":
-            return s1 * s2
-        if abs(s2) < 1e-6:
+            return a * b
+        if abs(b) < 1e-6:
             return math.nan
-        return s1 / s2
+        return a / b
 
-    def update(self, dt: float, sim: Simulator) -> None:
-        """Emit clamped result only when both inputs are fresh (ArithmeticComponent.cs:59-78)."""
-        deactivate = True
-        early_return = False
-        for i in range(2):
-            stale = self.time_since_received[i] > self.time_frame
-            deactivate = deactivate and stale
-            early_return = early_return or stale
-            self.time_since_received[i] += dt
-        self.is_active = not deactivate
-        if early_return:
+    def update(self, sim: Simulator) -> None:
+        """Send the clamped result only when both inputs are fresh."""
+        stale = False
+        for i in (0, 1):
+            if self.since[i] > self.time_frame:
+                stale = True
+            self.since[i] += DT
+        if stale:
             return
-        raw = self._calculate(self.received_signal[0], self.received_signal[1])
+        raw = self._calc()
         if math.isfinite(raw):
-            clamped = _clamp(raw, self.clamp_min, self.clamp_max)
-            self.last_output = clamped
-            sim.send_signal(self.item_id, "signal_out", _format_float(clamped))
+            out = _format_float(_clamp(raw, self.clamp_min, self.clamp_max))
+            if self.record:
+                self.sent.append(out)
+            sim.send(self.item_id, "signal_out", out)
 
-    def receive_signal(self, pin: str, value: str, sim: Simulator) -> None:
-        """Parse float (unparsable -> 0.0) and mark input fresh (ArithmeticComponent.cs:82-99)."""
-        if pin == "signal_in1":
-            _, parsed = _parse_float(value)
-            self.received_signal[0] = parsed
-            self.time_since_received[0] = 0.0
-            self.is_active = True
-        elif pin == "signal_in2":
-            _, parsed = _parse_float(value)
-            self.received_signal[1] = parsed
-            self.time_since_received[1] = 0.0
-            self.is_active = True
+    def receive(self, pin: str, value: str, sim: Simulator) -> None:
+        """Parse a float input; an unparsable one reads 0 (`ArithmeticComponent.cs:87`)."""
+        if pin in ("signal_in1", "signal_in2"):
+            ok, parsed = _parse_float(value)
+            idx = 0 if pin == "signal_in1" else 1
+            self.values[idx] = parsed if ok else 0.0
+            self.since[idx] = 0.0
 
 
-class GreaterNode(ComponentNode):
-    """GreaterComponent (GreaterComponent.cs:38-97, EqualsComponent.cs:92-98)."""
+class EqualsNode(Node):
+    """EqualsComponent: compares the last received strings (`EqualsComponent.cs:110-170`)."""
 
-    def __init__(self, item_id: int, identifier: str, key: str, attrs: dict[str, str]) -> None:
-        """Initialise greater-than comparator from XML."""
-        super().__init__(item_id, identifier, key)
-        _, tf = _parse_float(attrs.get("TimeFrame", "0"))
-        self.time_frame = max(0.0, tf)
-        self.output = attrs.get("Output", "1")
-        self.false_output = attrs.get("FalseOutput", "0")
-        self.value1_str = attrs.get("Value1", "")
-        self.value2_str = attrs.get("Value2", "")
-        _, self.fixed1 = _parse_float(self.value1_str)
-        _, self.fixed2 = _parse_float(self.value2_str)
-        init_age = max(self.time_frame * 2.0, 0.1)
-        self.time_since_received = [init_age, init_age]
-        self.received_values = [0.0, 0.0]
+    def __init__(self, spec: NodeSpec) -> None:
+        """Read outputs, fixed values and time frame."""
+        super().__init__(spec)
+        self.time_frame = max(0.0, _float_attr(self.attrs, "TimeFrame", 0.0))
+        self.output = self.attrs.get("Output", "1")
+        self.false_output = self.attrs.get("FalseOutput", "0")
+        self.value1 = self.attrs.get("Value1", "")
+        self.value2 = self.attrs.get("Value2", "")
+        init = max(self.time_frame * 2.0, 0.1)
+        self.since = [init, init]
+        self.signals: list[str | None] = [None, None]
 
-    def update(self, dt: float, sim: Simulator) -> None:
-        """Compare inputs and emit Output if value1 > value2 (GreaterComponent.cs:38-79)."""
-        v1 = self.received_values[0]
-        v2 = self.received_values[1]
-        send_output = False
-        for i in range(2):
-            if self.time_since_received[i] <= self.time_frame:
-                send_output = True
+    def update(self, sim: Simulator) -> None:
+        """Send Output when the strings match and an input is fresh."""
+        send = False
+        for i in (0, 1):
+            if self.since[i] <= self.time_frame:
+                send = True
             else:
-                if i == 0 and self.value1_str:
-                    v1 = self.fixed1
-                    send_output = True
-                elif i == 1 and self.value2_str:
-                    v2 = self.fixed2
-                    send_output = True
-            self.time_since_received[i] += dt
-        if send_output:
-            sig_out = self.output if v1 > v2 else self.false_output
-            if sig_out:
-                sim.send_signal(self.item_id, "signal_out", sig_out)
+                fixed = self.value1 if i == 0 else self.value2
+                if fixed:
+                    self.signals[i] = fixed
+                    send = True
+            self.since[i] += DT
+        if send:
+            out = (
+                self.output if self.signals[0] == self.signals[1] else self.false_output
+            )
+            if out:
+                sim.send(self.item_id, "signal_out", out)
 
-    def receive_signal(self, pin: str, value: str, sim: Simulator) -> None:
-        """Parse float input (unparsable -> 0.0) (GreaterComponent.cs:81-97)."""
+    def receive(self, pin: str, value: str, sim: Simulator) -> None:
+        """Store the string on an input."""
         if pin == "signal_in1":
-            _, parsed = _parse_float(value)
-            self.received_values[0] = parsed
-            self.time_since_received[0] = 0.0
+            self.signals[0] = value
+            self.since[0] = 0.0
         elif pin == "signal_in2":
-            _, parsed = _parse_float(value)
-            self.received_values[1] = parsed
-            self.time_since_received[1] = 0.0
+            self.signals[1] = value
+            self.since[1] = 0.0
         elif pin == "set_output":
             self.output = value
         elif pin == "set_falseoutput":
             self.false_output = value
 
 
-class NotNode(ComponentNode):
-    """NotComponent (NotComponent.cs:7-39)."""
+class GreaterNode(Node):
+    """GreaterComponent (`GreaterComponent.cs:38-97`)."""
 
-    def __init__(self, item_id: int, identifier: str, key: str, attrs: dict[str, str]) -> None:
-        """Initialise NOT gate from XML."""
-        super().__init__(item_id, identifier, key)
-        self.continuous_output = attrs.get("ContinuousOutput", "False").lower() == "true"
-        self.is_active = self.continuous_output
-        self.has_update = self.continuous_output
+    def __init__(self, spec: NodeSpec) -> None:
+        """Read outputs, fixed values and time frame."""
+        super().__init__(spec)
+        self.time_frame = max(0.0, _float_attr(self.attrs, "TimeFrame", 0.0))
+        self.output = self.attrs.get("Output", "1")
+        self.false_output = self.attrs.get("FalseOutput", "0")
+        ok1, f1 = _parse_float(self.attrs.get("Value1", ""))
+        ok2, f2 = _parse_float(self.attrs.get("Value2", ""))
+        self.fixed: list[float | None] = [f1 if ok1 else None, f2 if ok2 else None]
+        init = max(self.time_frame * 2.0, 0.1)
+        self.since = [init, init]
+        self.values = [0.0, 0.0]
+
+    def update(self, sim: Simulator) -> None:
+        """Send Output when value 1 > value 2 and an input is fresh."""
+        v = list(self.values)
+        send = False
+        for i in (0, 1):
+            if self.since[i] <= self.time_frame:
+                send = True
+            else:
+                fixed = self.fixed[i]
+                if fixed is not None:
+                    v[i] = fixed
+                    send = True
+            self.since[i] += DT
+        if send:
+            out = self.output if _f32(v[0]) > _f32(v[1]) else self.false_output
+            if out:
+                sim.send(self.item_id, "signal_out", out)
+
+    def receive(self, pin: str, value: str, sim: Simulator) -> None:
+        """Parse a float input; unparsable reads 0."""
+        if pin in ("signal_in1", "signal_in2"):
+            ok, parsed = _parse_float(value)
+            idx = 0 if pin == "signal_in1" else 1
+            self.values[idx] = parsed if ok else 0.0
+            self.since[idx] = 0.0
+        elif pin == "set_output":
+            self.output = value
+        elif pin == "set_falseoutput":
+            self.false_output = value
+
+
+class NotNode(Node):
+    """NotComponent (`NotComponent.cs:20-38`)."""
+
+    def __init__(self, spec: NodeSpec) -> None:
+        """Read ContinuousOutput."""
+        super().__init__(spec)
+        self.continuous = _bool_attr(self.attrs, "ContinuousOutput", False)
+        self.has_update = self.continuous
         self.signal_received = False
 
-    def update(self, dt: float, sim: Simulator) -> None:
-        """Emit '1' when ContinuousOutput is true and no input arrived (NotComponent.cs:20-28)."""
-        if not self.continuous_output:
-            return
+    def update(self, sim: Simulator) -> None:
+        """Send "1" when continuous and nothing arrived."""
         if not self.signal_received:
-            sim.send_signal(self.item_id, "signal_out", "1")
+            sim.send(self.item_id, "signal_out", "1")
         self.signal_received = False
 
-    def receive_signal(self, pin: str, value: str, sim: Simulator) -> None:
-        """Invert signal immediately on receipt (NotComponent.cs:30-38)."""
+    def receive(self, pin: str, value: str, sim: Simulator) -> None:
+        """Invert at once: "0" or empty -> "1", anything else -> "0"."""
         if pin != "signal_in":
             return
-        out = "1" if value in ("0", "") else "0"
         self.signal_received = True
-        sim.send_signal(self.item_id, "signal_out", out)
+        sim.send(self.item_id, "signal_out", "1" if value in ("0", "") else "0")
 
 
-class SignalCheckNode(ComponentNode):
-    """SignalCheckComponent (SignalCheckComponent.cs:54-80)."""
+class SignalCheckNode(Node):
+    """SignalCheckComponent: answers at once, nothing on an empty output."""
 
     has_update = False
 
-    def __init__(self, item_id: int, identifier: str, key: str, attrs: dict[str, str]) -> None:
-        """Initialise target signal and outputs from XML."""
-        super().__init__(item_id, identifier, key)
-        self.output = attrs.get("Output", "1")
-        self.false_output = attrs.get("FalseOutput", "0")
-        self.target_signal = attrs.get("TargetSignal", "")
-        self.is_active = False
+    def __init__(self, spec: NodeSpec) -> None:
+        """Read the target and outputs."""
+        super().__init__(spec)
+        self.output = self.attrs.get("Output", "1")
+        self.false_output = self.attrs.get("FalseOutput", "0")
+        self.target = self.attrs.get("TargetSignal", "")
 
-    def receive_signal(self, pin: str, value: str, sim: Simulator) -> None:
-        """Compare against TargetSignal and immediately emit Output/FalseOutput (SignalCheckComponent.cs:59-79)."""
+    def receive(self, pin: str, value: str, sim: Simulator) -> None:
+        """Compare and send (`SignalCheckComponent.cs`, `ReceiveSignal`)."""
         if pin == "signal_in":
-            out = self.output if value == self.target_signal else self.false_output
+            out = self.output if value == self.target else self.false_output
             if out:
-                sim.send_signal(self.item_id, "signal_out", out)
+                sim.send(self.item_id, "signal_out", out)
         elif pin == "set_output":
             self.output = value
         elif pin == "set_falseoutput":
             self.false_output = value
         elif pin == "set_targetsignal":
-            self.target_signal = value
+            self.target = value
 
 
-class RelayNode(ComponentNode):
-    """RelayComponent signal behaviour (RelayComponent.cs:34-43, 127-134, 338-356)."""
+class RelayNode(Node):
+    """RelayComponent signal side (`RelayComponent.cs`, `ReceiveSignal`, `Update:131`)."""
 
-    _SIGNAL_PAIRS = {
+    _PAIRS = {
         "signal_in": "signal_out",
         "signal_in1": "signal_out1",
         "signal_in2": "signal_out2",
@@ -572,950 +689,811 @@ class RelayNode(ComponentNode):
         "signal_in5": "signal_out5",
     }
 
-    def __init__(self, item_id: int, identifier: str, key: str, attrs: dict[str, str]) -> None:
-        """Initialise relay state from XML."""
-        super().__init__(item_id, identifier, key)
-        self.is_on = attrs.get("IsOn", "True").lower() == "true"
-        _, mp = _parse_float(attrs.get("MaxPower", "1000"))
-        self.max_power = max(0.0, mp)
-        self.set_state_log: list[str] = []
+    def __init__(self, spec: NodeSpec) -> None:
+        """Read the saved IsOn."""
+        super().__init__(spec)
+        self.is_on = _bool_attr(self.attrs, "IsOn", True)
 
-    def update(self, dt: float, sim: Simulator) -> None:
-        """Emit current IsOn state on state_out every frame (RelayComponent.cs:131)."""
-        sim.send_signal(self.item_id, "state_out", "1" if self.is_on else "0")
+    def update(self, sim: Simulator) -> None:
+        """Send state_out every frame."""
+        sim.send(self.item_id, "state_out", "1" if self.is_on else "0")
 
-    def receive_signal(self, pin: str, value: str, sim: Simulator) -> None:
-        """Pass signals when IsOn, or update state via toggle/set_state (RelayComponent.cs:338-356)."""
-        out_pin = self._SIGNAL_PAIRS.get(pin)
+    def receive(self, pin: str, value: str, sim: Simulator) -> None:
+        """Pass a signal when on; toggle ignores "0"; set_state is value != "0"."""
+        out_pin = self._PAIRS.get(pin)
         if out_pin is not None:
             if self.is_on:
-                sim.send_signal(self.item_id, out_pin, value)
+                sim.send(self.item_id, out_pin, value)
         elif pin == "toggle":
             if value != "0":
                 self.is_on = not self.is_on
         elif pin == "set_state":
-            self.set_state_log.append(value)
             self.is_on = value != "0"
 
 
-class ControllerNode(ComponentNode):
-    """Controller switch/lever (Controller.cs:96-147, 348-353)."""
+class ControllerNode(Node):
+    """Controller: lever/switch every frame, button once per press (`Controller.cs:348-353, 742-744`)."""
 
-    def __init__(self, item_id: int, identifier: str, key: str, attrs: dict[str, str]) -> None:
-        """Initialise toggle state and output strings from XML."""
-        super().__init__(item_id, identifier, key)
-        self.is_toggle = attrs.get("IsToggle", "False").lower() == "true"
-        self.state = attrs.get("State", "False").lower() == "true"
-        self.output = attrs.get("Output", "1")
-        self.false_output = attrs.get("FalseOutput", "0")
+    def __init__(self, spec: NodeSpec) -> None:
+        """Read IsToggle, State and the outputs (defaults "1" and "0")."""
+        super().__init__(spec)
+        self.is_toggle = _bool_attr(self.attrs, "IsToggle", False)
+        self.state = _bool_attr(self.attrs, "State", False)
+        self.output = self.attrs.get("Output", "1")
+        self.false_output = self.attrs.get("FalseOutput", "0")
         self.has_update = self.is_toggle
-        self.is_active = self.is_toggle
 
-    def update(self, dt: float, sim: Simulator) -> None:
-        """Continuously emit Output/FalseOutput when IsToggle is True (Controller.cs:348-353)."""
-        if not self.is_toggle:
+    def update(self, sim: Simulator) -> None:
+        """Send Output or FalseOutput every frame while a toggle."""
+        signal = self.output if self.state else self.false_output
+        if signal:
+            sim.send(self.item_id, "signal_out", signal)
+
+    def press(self, sim: Simulator) -> None:
+        """A character uses the controller: a toggle flips, a button sends Output once."""
+        if self.is_toggle:
+            self.state = not self.state
+        elif self.output:
+            sim.send(self.item_id, "signal_out", self.output)
+
+
+class TerminalNode(Node):
+    """Terminal: typed text goes out on signal_out once; received text is kept."""
+
+    has_update = False
+
+    def __init__(self, spec: NodeSpec) -> None:
+        """Start with an empty screen."""
+        super().__init__(spec)
+        self.lines: list[str] = []
+
+    def type_text(self, text: str, sim: Simulator) -> None:
+        """Send a typed line (`Terminal.cs`, `OutputValue`)."""
+        sim.send(self.item_id, "signal_out", text)
+
+    def receive(self, pin: str, value: str, sim: Simulator) -> None:
+        """Show text received on signal_in."""
+        if pin in ("signal_in", "set_text"):
+            self.lines.append(value)
+
+
+class SteeringNode(Node):
+    """Nav terminal: the docking button sends "1" on toggle_docking (`Steering.cs:824`)."""
+
+    has_update = False
+
+    def press_docking(self, sim: Simulator) -> None:
+        """Press the docking button once."""
+        sim.send(self.item_id, "toggle_docking", "1")
+
+
+class RegexNode(Node):
+    """RegExFindComponent (`RegExFindComponent.cs`, `Update`)."""
+
+    def __init__(self, spec: NodeSpec) -> None:
+        """Compile the saved expression."""
+        super().__init__(spec)
+        self.expression = self.attrs.get("Expression", "")
+        self.output = self.attrs.get("Output", "1")
+        self.false_output = self.attrs.get("FalseOutput", "0")
+        self.use_group = _bool_attr(self.attrs, "UseCaptureGroup", False)
+        self.continuous = _bool_attr(self.attrs, "ContinuousOutput", True)
+        self.regex = re.compile(self.expression) if self.expression else None
+        self.received_signal: str | None = None
+        self.previous: str | None = None
+        self.match: re.Match[str] | None = None
+        self.sent_once = False
+
+    def update(self, sim: Simulator) -> None:
+        """Match a new input and send the group, Output or FalseOutput."""
+        if self.regex is None:
             return
-        sig = self.output if self.state else self.false_output
-        if sig:
-            sim.send_signal(self.item_id, "signal_out", sig)
-
-
-class DockingPortNode(ComponentNode):
-    """DockingPort state_out emitter (DockingPort.cs:1117, 1176)."""
-
-    def __init__(self, item_id: int, identifier: str, key: str) -> None:
-        """Initialise undocked state."""
-        super().__init__(item_id, identifier, key)
-        self.docked = False
-
-    def update(self, dt: float, sim: Simulator) -> None:
-        """Emit '1' when docked and '0' when undocked (DockingPort.cs:1117, 1176)."""
-        sim.send_signal(self.item_id, "state_out", "1" if self.docked else "0")
-
-
-class PowerContainerNode(ComponentNode):
-    """PowerContainer (PowerContainer.cs:64-122, 161-312, 375-400)."""
-
-    def __init__(self, item_id: int, identifier: str, key: str, attrs: dict[str, str]) -> None:
-        """Initialise battery parameters from XML."""
-        super().__init__(item_id, identifier, key)
-        _, self.max_output = _parse_float(attrs.get("MaxOutPut", "10"))
-        _, cap = _parse_float(attrs.get("Capacity", "10"))
-        self.capacity = max(cap, 1.0)
-        _, ch = _parse_float(attrs.get("Charge", "0"))
-        self.charge = _clamp(ch, 0.0, self.capacity)
-        self.prev_charge = self.charge
-        _, mrs = _parse_float(attrs.get("MaxRechargeSpeed", "10"))
-        self.max_recharge_speed = max(mrs, 1.0)
-        _, rs = _parse_float(attrs.get("RechargeSpeed", "0"))
-        self.recharge_speed = _clamp(rs, 0.0, self.max_recharge_speed)
-        self.exponential = attrs.get("ExponentialRechargeSpeed", "False").lower() == "true"
-        _, eff = _parse_float(attrs.get("Efficiency", "0.95"))
-        self.efficiency = _clamp(eff, 0.0, 1.0)
-        self.output_disabled = False
-        self.curr_power_output = 0.0
-        self.curr_power_consumption = 0.0
-
-    def update(self, dt: float, sim: Simulator) -> None:
-        """Emit charge and output signals each frame (PowerContainer.cs:192-196)."""
-        sim.send_signal(self.item_id, "power_value_out", str(_round_half_away(self.curr_power_output)))
-        sim.send_signal(self.item_id, "charge", str(_round_half_away(self.charge)))
-        charge_pct = _round_half_away(self.charge / self.capacity * 100.0)
-        sim.send_signal(self.item_id, "charge_%", str(charge_pct))
-        rate_pct = _round_half_away(self.recharge_speed / self.max_recharge_speed * 100.0)
-        sim.send_signal(self.item_id, "charge_rate", str(rate_pct))
-
-    def receive_signal(self, pin: str, value: str, sim: Simulator) -> None:
-        """Handle disable_output and set_rate (PowerContainer.cs:375-400)."""
-        if pin == "disable_output":
-            self.output_disabled = value != "0"
-        elif pin == "set_rate":
-            # PowerContainer.cs:384-389: ignores unparsable values.
-            ok, temp_speed = _parse_float(value)
-            if not ok:
-                return
-            rate = _clamp(temp_speed / 100.0, 0.0, 1.0)
-            raw_speed = _clamp(rate * self.max_recharge_speed, 0.0, self.max_recharge_speed)
-            # PowerContainer.cs:105: rounds to nearest 10% of MaxRechargeSpeed.
-            step = max(self.max_recharge_speed * 0.1, 1.0)
-            self.recharge_speed = _clamp(_round_towards_closest(raw_speed, step), 0.0, self.max_recharge_speed)
-
-    def get_input_draw(self) -> float:
-        """Compute power drawn on power_in (PowerContainer.cs:205-232)."""
-        if self.charge >= self.capacity:
-            self.charge = self.capacity
-            self.curr_power_consumption = 0.0
-            return 0.0
-        missing = self.capacity - self.charge
-        target = self.recharge_speed
-        if self.exponential:
-            target = ((self.recharge_speed / self.max_recharge_speed) ** 2) * self.max_recharge_speed
-        if missing < 1.0:
-            target *= missing
-        self.curr_power_consumption = _clamp(target, 0.0, self.max_recharge_speed)
-        return self.curr_power_consumption
-
-    def max_power_out(self, dt: float) -> float:
-        """Compute maximum instantaneous output on power_out (PowerContainer.cs:249-268)."""
-        if self.output_disabled:
-            return 0.0
-        charge_ratio = self.prev_charge / self.capacity
-        if charge_ratio < 0.1:
-            max_out = max(charge_ratio * 10.0, 0.0) * self.max_output
+        if not self.continuous and self.sent_once:
+            return
+        if self.received_signal is not None and self.received_signal != self.previous:
+            self.match = self.regex.search(self.received_signal)
+            self.previous = self.received_signal
+        if self.match is not None:
+            if self.use_group:
+                try:
+                    out = self.match.group(int(self.output))
+                except (ValueError, IndexError):
+                    out = self.false_output
+            else:
+                out = self.output
         else:
-            max_out = self.max_output
-        return min(max_out, self.prev_charge * 60.0 / dt)
+            out = self.false_output
+        if out:
+            sim.send(self.item_id, "signal_out", out)
+        if not self.continuous:
+            self.sent_once = True
 
-    def resolve_group_power(
-        self,
-        share_ratio: float,
-        max_out: float,
-        input_voltage: float,
-        dt: float,
-    ) -> tuple[float, float]:
-        """Resolve one power grid tick within a shared PowerSourceGroup (PowerContainer.cs:283-312).
+    def receive(self, pin: str, value: str, sim: Simulator) -> None:
+        """Store the input and allow one more output."""
+        if pin == "signal_in":
+            self.received_signal = value
+            self.sent_once = False
 
-        Args:
-            share_ratio: Clamped `(load - higher_priority_power) / group_max_out` in `[0, 1]`.
-            max_out: This battery's capped maximum power output for this tick.
-            input_voltage: Voltage available on `power_in` (1.0 live outpost, 0.0 dead/undocked).
-            dt: Frame time step in seconds.
 
-        Returns:
-            Tuple `(power_supplied, input_draw)` in kW.
-        """
-        in_draw = self.get_input_draw()
-        self.curr_power_output = _clamp(share_ratio, 0.0, 1.0) * max_out if max_out > 0.0 else 0.0
+class DelayNode(Node):
+    """DelayComponent, ported line for line (`DelayComponent.cs:33-139`)."""
 
-        # PowerContainer.cs:304 & 309: charge in and discharge out.
-        self.charge = _clamp(
-            self.charge + (in_draw * input_voltage) / 60.0 * dt * self.efficiency,
-            0.0,
-            self.capacity,
+    def __init__(self, spec: NodeSpec) -> None:
+        """Read the delay and reset flags; ticks use the game's float/double maths."""
+        super().__init__(spec)
+        delay = _f32(_float_attr(self.attrs, "Delay", 1.0))
+        self.delay_ticks = int(delay / (1.0 / 60.0))
+        self.queue_size = max(self.delay_ticks, 1) * 2
+        self.reset_any = _bool_attr(self.attrs, "ResetWhenSignalReceived", False)
+        self.reset_diff = _bool_attr(
+            self.attrs, "ResetWhenDifferentSignalReceived", False
         )
-        self.charge = _clamp(
-            self.charge - (self.curr_power_output / 60.0) * dt,
-            0.0,
-            self.capacity,
+        # Each entry: [value, send_timer, send_duration].
+        self.queue: list[list[object]] = []
+        self.prev: list[object] | None = None
+
+    def update(self, sim: Simulator) -> None:
+        """Count down and send due signals (`DelayComponent.cs:67-95`)."""
+        if not self.queue:
+            return
+        for entry in self.queue:
+            entry[1] = int(str(entry[1])) - 1
+        while self.queue and int(str(self.queue[0][1])) <= 0:
+            head = self.queue[0]
+            head[2] = int(str(head[2])) - 1
+            sim.send(self.item_id, "signal_out", str(head[0]))
+            if int(str(head[2])) <= 0:
+                if self.queue and self.queue[0] is head:
+                    self.queue.pop(0)
+            else:
+                break
+
+    def receive(self, pin: str, value: str, sim: Simulator) -> None:
+        """Queue a signal, merging repeats and resetting (`DelayComponent.cs:97-125`)."""
+        if pin != "signal_in":
+            return
+        if len(self.queue) >= self.queue_size:
+            return
+        if self.reset_any:
+            self.prev = None
+            self.queue.clear()
+        if self.reset_diff and self.queue and self.queue[0][0] != value:
+            self.prev = None
+            self.queue.clear()
+        prev = self.prev
+        if prev is not None and prev[0] == value:
+            timer, duration = int(str(prev[1])), int(str(prev[2]))
+            if timer + duration == self.delay_ticks or (timer <= 0 and duration > 0):
+                prev[2] = duration + 1
+                return
+        entry: list[object] = [value, self.delay_ticks, 1]
+        self.prev = entry
+        self.queue.append(entry)
+
+
+class DockingPortNode(Node):
+    """Docking port: state_out every frame, set_state/toggle dock or undock (`DockingPort.cs:1100-1176, 1325-1336`).
+
+    A dock command locks after `LOCK_DELAY_S`, the longest the joint pulls the
+    subs together before `Lock` is forced (`DockingPort.cs:51, 1136`); state_out
+    reads "1" only once locked. Undocking is immediate.
+    """
+
+    LOCK_DELAY_S = 1.0
+
+    def __init__(self, spec: NodeSpec) -> None:
+        """Start undocked."""
+        super().__init__(spec)
+        self.docked = False
+        self.can_dock = True
+        self.locking: float | None = None
+
+    def update(self, sim: Simulator) -> None:
+        """Advance a pending lock, then send "1" when locked to a port, else "0"."""
+        if self.locking is not None:
+            self.locking -= DT
+            if self.locking <= 0.0:
+                self.locking = None
+                self.docked = True
+        sim.send(self.item_id, "state_out", "1" if self.docked else "0")
+
+    def receive(self, pin: str, value: str, sim: Simulator) -> None:
+        """Undock on "0"; start docking on non-"0" when a port is in reach."""
+        docking = self.docked or self.locking is not None
+        new_state = docking
+        if pin == "toggle":
+            if value != "0":
+                new_state = not docking
+        elif pin in ("set_active", "set_state"):
+            new_state = value != "0"
+        if new_state == docking:
+            return
+        if not new_state:
+            self.docked = False
+            self.locking = None
+        elif self.can_dock:
+            self.locking = self.LOCK_DELAY_S
+
+
+class DoorNode(Node):
+    """Door/hatch: open state moves at OpeningSpeed/ClosingSpeed; state_out every frame (`Door.cs:445-524, 856-876`)."""
+
+    def __init__(self, spec: NodeSpec) -> None:
+        """Read IsOpen and the speeds."""
+        super().__init__(spec)
+        self.is_open = _bool_attr(self.attrs, "IsOpen", False)
+        self.open_state = 1.0 if self.is_open else 0.0
+        self.opening_speed = _float_attr(self.attrs, "OpeningSpeed", 3.0)
+        self.closing_speed = _float_attr(self.attrs, "ClosingSpeed", 3.0)
+        self.set_log: list[tuple[float, str, str]] = []
+
+    def update(self, sim: Simulator) -> None:
+        """Move the door and send its logical state."""
+        if self.is_open:
+            self.open_state = min(1.0, self.open_state + DT * self.opening_speed)
+        else:
+            self.open_state = max(0.0, self.open_state - DT * self.closing_speed)
+        sim.send(self.item_id, "state_out", "1" if self.is_open else "0")
+
+    def receive(self, pin: str, value: str, sim: Simulator) -> None:
+        """Toggle on a non-"0" value; set_state opens on value != "0"."""
+        if pin == "toggle":
+            if value == "0":
+                return
+            self.set_log.append((sim.total_time, pin, value))
+            self.is_open = not self.is_open
+        elif pin == "set_state":
+            self.set_log.append((sim.total_time, pin, value))
+            self.is_open = value != "0"
+
+
+class PumpNode(Node):
+    """Pump: set_active/set_speed, water flow, condition_out (`Pump.cs:121-260`, `Repairable.cs:448-475`)."""
+
+    def __init__(self, spec: NodeSpec) -> None:
+        """Read IsOn, MaxFlow and the saved condition."""
+        super().__init__(spec)
+        self.is_active = _bool_attr(self.attrs, "IsOn", False)
+        self.max_flow = _float_attr(self.attrs, "MaxFlow", 80.0)
+        self.flow_percentage = _float_attr(self.attrs, "FlowPercentage", 0.0)
+        self.condition = _float_attr(self.attrs, "conditionpercentage", 100.0)
+
+    def update(self, sim: Simulator) -> None:
+        """Send condition_out (also at 0: `UpdateBroken` calls `Update`) and move water."""
+        sim.send(self.item_id, "condition_out", str(int(self.condition)))
+        hull = (
+            sim.hulls.get(self.spec.hull_id) if self.spec.hull_id is not None else None
         )
-        self.prev_charge = self.charge
-        return (self.curr_power_output, in_draw if input_voltage > 0.0 else 0.0)
+        if hull is None or not self.is_active or self.condition <= 0.0:
+            return
+        if self.flow_percentage <= 0.0 and hull.water <= 0.0:
+            return
+        flow = self.flow_percentage / 100.0 * self.max_flow
+        flow *= 0.5 + 0.5 * (self.condition / 100.0)
+        units = flow * DT * PUMP_UNITS_PER_FLOW
+        hull.water = _clamp(hull.water + units / hull.volume, 0.0, 1.0)
 
-    def resolve_power(
-        self,
-        load_remaining: float,
-        input_voltage: float,
-        dt: float,
-    ) -> tuple[float, float]:
-        """Resolve one power grid tick for a single battery (PowerContainer.cs:283-312).
-
-        Args:
-            load_remaining: Unmet load after higher-priority sources (Reactor).
-            input_voltage: Voltage available on `power_in` (1.0 live outpost, 0.0 dead/undocked).
-            dt: Frame time step in seconds.
-
-        Returns:
-            Tuple `(power_supplied, input_draw)` in kW.
-        """
-        max_out = self.max_power_out(dt)
-        share_ratio = _clamp(load_remaining / max_out, 0.0, 1.0) if (max_out > 0.0 and load_remaining > 0.0) else 0.0
-        return self.resolve_group_power(share_ratio, max_out, input_voltage, dt)
+    def receive(self, pin: str, value: str, sim: Simulator) -> None:
+        """Handle toggle, set_active and set_speed (`Pump.cs:239-258`)."""
+        if pin == "toggle":
+            self.is_active = not self.is_active
+        elif pin == "set_active":
+            self.is_active = value != "0"
+        elif pin == "set_speed":
+            ok, speed = _parse_float(value)
+            if ok and math.isfinite(speed):
+                self.flow_percentage = _clamp(speed, -100.0, 100.0)
 
 
-class ReactorNode(ComponentNode):
-    """ReactorBase + Reactor (ReactorBase.cs:17-343, Reactor.cs:161-257, 414-436)."""
+class WaterDetectorNode(Node):
+    """WaterDetector (`WaterDetector.cs:70-125`)."""
 
-    SIGNAL_ADJUST_SPEED = 5.0  # ReactorBase.cs:17
+    STATE_SWITCH_INTERVAL = 1.0
 
-    def __init__(self, item_id: int, identifier: str, key: str, attrs: dict[str, str]) -> None:
-        """Initialise reactor parameters from XML."""
-        super().__init__(item_id, identifier, key)
-        _, self.max_power_output = _parse_float(attrs.get("MaxPowerOutput", "10000"))
-        self.power_on = True
-        self.broken = False
-        self.available_fuel = 80.0  # Standard uranium fuel rod (reactor.xml:120)
-        self.fission_rate = 0.0
-        self.turbine_output = 0.0
-        self.target_fission_rate = 0.0
-        self.target_turbine_output = 0.0
+    def __init__(self, spec: NodeSpec) -> None:
+        """Read the outputs."""
+        super().__init__(spec)
+        self.output = self.attrs.get("Output", "1")
+        self.false_output = self.attrs.get("FalseOutput", "0")
+        self.in_water = False
+        self.switch_delay = 0.0
+
+    def update(self, sim: Simulator) -> None:
+        """Send signal_out, water_% and high_pressure every frame."""
+        hull = (
+            sim.hulls.get(self.spec.hull_id) if self.spec.hull_id is not None else None
+        )
+        if self.switch_delay > 0.0:
+            self.switch_delay -= DT
+        else:
+            prev = self.in_water
+            self.in_water = False
+            if hull is not None and hull.percentage() > 0:
+                bottom = self.spec.rect[1] - self.spec.rect[3]
+                if hull.surface() > bottom:
+                    self.in_water = True
+            if prev != self.in_water:
+                self.switch_delay = self.STATE_SWITCH_INTERVAL
+        out = self.output if self.in_water else self.false_output
+        if out:
+            sim.send(self.item_id, "signal_out", out)
+        if hull is not None:
+            sim.send(self.item_id, "water_%", str(hull.percentage()))
+        high = hull is None or hull.lethal_pressure > 5.0
+        sim.send(self.item_id, "high_pressure", "1" if high else "0")
+
+
+@dataclass
+class Character:
+    """Someone in a motion sensor's range."""
+
+    alive: bool = True
+    moving: bool = True
+
+
+class MotionSensorNode(Node):
+    """MotionSensor: moving characters in range, corpses only without IgnoreDead (`MotionSensor.cs:211-346`)."""
+
+    def __init__(self, spec: NodeSpec) -> None:
+        """Read IgnoreDead, the outputs and the update interval."""
+        super().__init__(spec)
+        self.ignore_dead = _bool_attr(self.attrs, "IgnoreDead", False)
+        self.output = self.attrs.get("Output", "1")
+        self.false_output = self.attrs.get("FalseOutput", "0")
+        self.interval = _float_attr(self.attrs, "UpdateInterval", 0.1)
+        self.timer = 0.0
+        self.detected = False
+        self.characters: list[Character] = []
+
+    def update(self, sim: Simulator) -> None:
+        """Send the last result, then re-check every UpdateInterval."""
+        out = self.output if self.detected else self.false_output
+        if out:
+            sim.send(self.item_id, "state_out", out)
+        self.timer -= DT
+        if self.timer > 0.0:
+            return
+        self.timer = self.interval
+        self.detected = any(
+            c.moving and (c.alive or not self.ignore_dead) for c in self.characters
+        )
+
+
+class PowerTransferNode(Node):
+    """Junction box: grid power and load every frame (`PowerTransfer.cs:220-248`).
+
+    A broken or overloaded box sends neither value; set `silent` to model that.
+    """
+
+    silent = False
+
+    def update(self, sim: Simulator) -> None:
+        """Send the grid's rounded power and load, unless the box is silent."""
+        if self.silent:
+            return
+        sim.send(self.item_id, "power_value_out", str(int(round(sim.grid_power))))
+        sim.send(self.item_id, "load_value_out", str(int(round(sim.grid_load))))
+
+
+class PowerContainerNode(Node):
+    """Battery or supercapacitor, signal side only (`PowerContainer.cs:192-196, 375-400`)."""
+
+    def __init__(self, spec: NodeSpec) -> None:
+        """Read the rates; the charge starts full (the sub is powered)."""
+        super().__init__(spec)
+        self.capacity = max(_float_attr(self.attrs, "Capacity", 10.0), 1.0)
+        self.charge = self.capacity
+        self.max_recharge = max(_float_attr(self.attrs, "MaxRechargeSpeed", 10.0), 1.0)
+        self.recharge_speed = _clamp(
+            _float_attr(self.attrs, "RechargeSpeed", 0.0), 0.0, self.max_recharge
+        )
+
+    def update(self, sim: Simulator) -> None:
+        """Send the charge readouts."""
+        pct = int(math.floor(self.charge / self.capacity * 100.0 + 0.5))
+        sim.send(self.item_id, "charge_%", str(pct))
+        rate = int(math.floor(self.recharge_speed / self.max_recharge * 100.0 + 0.5))
+        sim.send(self.item_id, "charge_rate", str(rate))
+
+    def receive(self, pin: str, value: str, sim: Simulator) -> None:
+        """set_rate is a percentage, rounded to 10% steps (`PowerContainer.cs:105, 384-389`)."""
+        if pin == "set_rate":
+            ok, pct = _parse_float(value)
+            if not ok or not math.isfinite(pct):
+                return
+            raw = _clamp(pct / 100.0, 0.0, 1.0) * self.max_recharge
+            step = max(self.max_recharge * 0.1, 1.0)
+            self.recharge_speed = _clamp(
+                round(raw / step) * step, 0.0, self.max_recharge
+            )
+
+
+class ReactorNode(Node):
+    """Reactor (`ReactorBase.cs:167-343`, `Reactor.cs:132-436`)."""
+
+    SIGNAL_SPEED = 5.0  # ReactorBase.cs:17
+
+    def __init__(self, spec: NodeSpec) -> None:
+        """Read the saved reactor settings; fuel is a scenario input."""
+        super().__init__(spec)
+        self.max_power = _float_attr(self.attrs, "MaxPowerOutput", 10000.0)
+        self.power_on = _bool_attr(self.attrs, "PowerOn", False)
+        self.meltdown_delay = _float_attr(self.attrs, "MeltdownDelay", 120.0)
+        self.fire_delay = _float_attr(self.attrs, "FireDelay", 30.0)
+        self.fuel = 0.0
+        self.degree_of_success = 0.0
+        self.fission = 0.0
+        self.turbine = 0.0
+        self.target_fission = 0.0
+        self.target_turbine = 0.0
+        self.correct_turbine = 0.0
         self.temperature = 0.0
         self.load = 0.0
-        self.curr_power_output = 0.0
-        self.signal_target_fission: float | None = None
-        self.signal_target_turbine: float | None = None
-        self.last_fission_sig_time = -10.0
-        self.last_turbine_sig_time = -10.0
-        self.last_commanded_turbine: float | None = None
-        self.last_commanded_fission: float | None = None
+        self.output = 0.0
+        self.min_out = 0.0
+        self.max_out = 0.0
+        self.sig_fission: float | None = None
+        self.sig_turbine: float | None = None
+        self.sig_fission_time = -10.0
+        self.sig_turbine_time = -10.0
+        self.meltdown_timer = 0.0
+        self.fire_timer = 0.0
+        self.fires = 0
+        self.melted_down = False
+        self.commands: list[tuple[str, str]] = []
 
-    def set_steady_state(self, load_kw: float, fuel: float = 80.0) -> None:
-        """Initialise the reactor at steady state for `load_kw`."""
-        self.power_on = True
-        self.broken = False
-        self.available_fuel = fuel
-        self.load = load_kw
-        turbine = _clamp(load_kw / (self.max_power_output / 100.0), 0.0, 100.0)
-        fission = _clamp(turbine * 75.0 / fuel, 0.0, 100.0) if fuel > 0.0 else 0.0
-        self.target_turbine_output = turbine
-        self.turbine_output = turbine
-        self.target_fission_rate = fission
-        self.fission_rate = fission
-        self.temperature = 0.5 * turbine
-        self.curr_power_output = load_kw
+    def _windows(self) -> tuple[tuple[float, float], tuple[float, float], float]:
+        """Optimal turbine and temperature windows and the allowed max (`Reactor.cs:195-203`)."""
+        d = self.degree_of_success
+        tol = 2.5 + (10.0 - 2.5) * d
+        opt_turbine = (self.correct_turbine - tol, self.correct_turbine + tol)
+        opt_temp = (40.0 + (30.0 - 40.0) * d, 60.0 + (70.0 - 60.0) * d)
+        allowed_max = 70.0 + (90.0 - 70.0) * d
+        return opt_turbine, opt_temp, allowed_max
 
-    def set_dead(self) -> None:
-        """Put reactor into powered-off / zero-output dead state (still intact)."""
-        self.power_on = False
-        self.broken = False
-        self.available_fuel = 0.0
-        self.target_fission_rate = 0.0
-        self.target_turbine_output = 0.0
-        self.fission_rate = 0.0
-        self.turbine_output = 0.0
-        self.temperature = 0.0
-        self.curr_power_output = 0.0
-
-    def set_broken(self) -> None:
-        """Put reactor into condition-0 broken state (Item.cs:2939-2941, Reactor.cs:372-378)."""
-        self.broken = True
-        self.power_on = False
-        self.target_fission_rate = 0.0
-        self.target_turbine_output = 0.0
-        self.fission_rate = 0.0
-        self.turbine_output = 0.0
-        self.curr_power_output = 0.0
-
-    def update(self, dt: float, sim: Simulator) -> None:
-        """Advance reactor dynamics and emit telemetry signals (ReactorBase.cs:193-250, Reactor.cs:162-218, 372-378)."""
-        if self.broken:
-            # Item.cs:2939-2941 runs UpdateBroken instead of Update when condition <= 0.
-            # Reactor.cs:372-378 sends only temperature_out, never power_value_out.
-            self.temperature = max(0.0, self.temperature - dt * 1000.0)
-            return
-        if not self.power_on:
-            self.target_fission_rate = 0.0
-            self.target_turbine_output = 0.0
-        # ReactorBase.cs:203-204
-        self.fission_rate += (min(self.target_fission_rate, self.available_fuel) - self.fission_rate) * dt
-        self.turbine_output += (self.target_turbine_output - self.turbine_output) * dt
-
-        # ReactorBase.cs:247-249
-        sim.send_signal(self.item_id, "power_value_out", str(int(self.curr_power_output)))
-        sim.send_signal(self.item_id, "load_value_out", str(int(self.load)))
-        sim.send_signal(self.item_id, "fuel_out", str(int(self.available_fuel)))
-
-        # Reactor.cs:162-186
-        now = sim.total_time
-        if self.signal_target_fission is not None and self.last_fission_sig_time > now - 1.0:
-            self.target_fission_rate = _adjust_no_overshoot(
-                self.target_fission_rate,
-                self.signal_target_fission,
-                dt * self.SIGNAL_ADJUST_SPEED,
-            )
-        else:
-            self.signal_target_fission = None
-
-        if self.signal_target_turbine is not None and self.last_turbine_sig_time > now - 1.0:
-            self.target_turbine_output = _adjust_no_overshoot(
-                self.target_turbine_output,
-                self.signal_target_turbine,
-                dt * self.SIGNAL_ADJUST_SPEED,
-            )
-        else:
-            self.signal_target_turbine = None
-
-        # Reactor.cs:210-213, 254
-        heat = self.fission_rate * (self.available_fuel / 100.0) * 2.0
-        temp_diff = (heat - self.turbine_output) - self.temperature
-        step = 10.0 * dt
-        if temp_diff > 0.0:
-            self.temperature += min(step, temp_diff)
-        elif temp_diff < 0.0:
-            self.temperature -= min(step, -temp_diff)
-        self.temperature = _clamp(self.temperature, 0.0, 100.0)
-
-    def receive_signal(self, pin: str, value: str, sim: Simulator) -> None:
-        """Accept set_fissionrate / set_turbineoutput only while PowerOn (Reactor.cs:414-436)."""
-        if pin == "set_fissionrate":
-            ok, val = _parse_float(value)
-            if ok:
-                self.last_commanded_fission = _clamp(val, 0.0, 100.0)
-            if self.power_on and ok:
-                self.signal_target_fission = _clamp(val, 0.0, 100.0)
-                self.last_fission_sig_time = sim.total_time
-        elif pin == "set_turbineoutput":
-            ok, val = _parse_float(value)
-            if ok:
-                self.last_commanded_turbine = _clamp(val, 0.0, 100.0)
-            if self.power_on and ok:
-                self.signal_target_turbine = _clamp(val, 0.0, 100.0)
-                self.last_turbine_sig_time = sim.total_time
-
-    def resolve_power(self, grid_load: float) -> float:
-        """Compute reactor power output at Reactor priority (Reactor.cs:227-250, ReactorBase.cs:309-343, Powered.cs:371)."""
-        self.load = grid_load
-        if self.broken:
-            # Powered.cs:371 excludes condition <= 0 items from power grids.
-            self.curr_power_output = 0.0
+    def resolve_power(self, load_left: float) -> float:
+        """Reactor share of the grid (`Reactor.cs:227-250`, `ReactorBase.cs:309-343`)."""
+        if self.melted_down:
+            self.output = 0.0
+            self.load = load_left
             return 0.0
-        if not self.power_on and self.turbine_output <= 0.0 and self.temperature <= 0.0:
-            self.curr_power_output = 0.0
-            return 0.0
+        opt_turbine, opt_temp, _ = self._windows()
         tol = 1.0
+        if (
+            opt_turbine[0] < self.turbine < opt_turbine[1]
+            and opt_temp[0] < self.temperature < opt_temp[1]
+        ):
+            tol = 3.0
         temp_factor = min(self.temperature / 50.0, 1.0)
-        min_out = self.max_power_output * _clamp(min((self.turbine_output - tol) / 100.0, temp_factor), 0.0, 1.0)
-        max_out = self.max_power_output * min((self.turbine_output + tol) / 100.0, temp_factor)
-        if max_out < min_out:
-            max_out = min_out
-        if max_out > min_out:
-            ratio = max((grid_load - min_out) / (max_out - min_out), 0.0)
-            out = _clamp(ratio * (max_out - min_out) + min_out, min_out, max_out)
+        lo = self.max_power * _clamp(
+            min((self.turbine - tol) / 100.0, temp_factor), 0.0, 1.0
+        )
+        hi = self.max_power * min((self.turbine + tol) / 100.0, temp_factor)
+        self.min_out, self.max_out = lo, hi
+        if hi - lo != 0.0:
+            ratio = max((load_left - lo) / (hi - lo), 0.0)
         else:
-            out = min_out
-        self.curr_power_output = out
+            ratio = 0.0
+        out = _clamp(ratio * (hi - lo) + lo, lo, max(lo, hi))
+        self.output = out
+        self.load = max(load_left, 0.0)
         return out
 
+    def update(self, sim: Simulator) -> None:
+        """One reactor frame: rates, readouts, signal targets, heat, failures."""
+        if self.melted_down:
+            return
+        prev_fuel = self.fuel
+        if not self.power_on:
+            self.target_fission = 0.0
+            self.target_turbine = 0.0
+        self.fission += (min(self.target_fission, self.fuel) - self.fission) * DT
+        self.turbine += (self.target_turbine - self.turbine) * DT
+        sim.send(self.item_id, "power_value_out", str(int(self.output)))
+        sim.send(self.item_id, "load_value_out", str(int(self.load)))
+        sim.send(self.item_id, "fuel_out", str(int(self.fuel)))
+        now = sim.total_time
+        if self.sig_fission is not None and self.sig_fission_time > now - 1.0:
+            self.target_fission = _adjust(
+                self.target_fission, self.sig_fission, DT * self.SIGNAL_SPEED
+            )
+        else:
+            self.sig_fission = None
+        if self.sig_turbine is not None and self.sig_turbine_time > now - 1.0:
+            self.target_turbine = _adjust(
+                self.target_turbine, self.sig_turbine, DT * self.SIGNAL_SPEED
+            )
+        else:
+            self.sig_turbine = None
+        if self.max_power > 0.0:
+            diff = self.load / self.max_power * 100.0 - self.correct_turbine
+            self.correct_turbine += _clamp(diff, -20.0, 20.0) * DT
+        heat = self.fission * (prev_fuel / 100.0) * 2.0
+        temp_diff = (heat - self.turbine) - self.temperature
+        step = math.copysign(10.0 * DT, temp_diff)
+        self.temperature = _clamp(
+            self.temperature + _clamp(step, -abs(temp_diff), abs(temp_diff)), 0.0, 100.0
+        )
+        sim.send(self.item_id, "temperature_out", str(int(self.temperature * 100.0)))
+        _, opt_temp, allowed_max = self._windows()
+        if self.temperature > allowed_max:
+            sim.send(self.item_id, "meltdown_warning", "1")
+            self.meltdown_timer += DT
+            if self.meltdown_timer > self.meltdown_delay:
+                self.melted_down = True
+                self.output = 0.0
+                return
+        else:
+            sim.send(self.item_id, "meltdown_warning", "0")
+            self.meltdown_timer = max(0.0, self.meltdown_timer - DT)
+        if self.temperature > opt_temp[1]:
+            self.fire_timer += DT
+            if self.fire_timer >= self.fire_delay:
+                self.fires += 1
+                self.fire_timer = 0.0
+        else:
+            self.fire_timer = max(0.0, self.fire_timer - DT)
 
-def _adjust_no_overshoot(current: float, target: float, speed: float) -> float:
-    """Move `current` toward `target` by at most `speed` (ReactorBase.cs:293-296)."""
+    def receive(self, pin: str, value: str, sim: Simulator) -> None:
+        """set_fissionrate/set_turbineoutput while PowerOn (`Reactor.cs:414-436`)."""
+        if pin not in ("set_fissionrate", "set_turbineoutput"):
+            if pin == "shutdown":
+                self.power_on = False
+            return
+        if self.record:
+            self.commands.append((pin, value))
+        ok, val = _parse_float(value)
+        if not (self.power_on and ok):
+            return
+        target = val if math.isnan(val) else _clamp(val, 0.0, 100.0)
+        if pin == "set_fissionrate":
+            self.sig_fission = target
+            self.sig_fission_time = sim.total_time
+        else:
+            self.sig_turbine = target
+            self.sig_turbine_time = sim.total_time
+
+
+def _adjust(current: float, target: float, speed: float) -> float:
+    """Move toward `target` by at most `speed` (`ReactorBase.cs:293-296`)."""
     if target < current:
         return max(target, current - speed)
     return min(target, current + speed)
 
 
-def _instantiate_node(spec: NodeSpec) -> ComponentNode:
-    """Create a fresh `ComponentNode` from an immutable `NodeSpec`."""
-    attrs = dict(spec.attrs)
-    tag = spec.comp_tag
-    if tag == "Reactor":
-        return ReactorNode(spec.item_id, spec.identifier, spec.key, attrs)
-    if tag == "PowerContainer":
-        return PowerContainerNode(spec.item_id, spec.identifier, spec.key, attrs)
-    if tag == "DockingPort":
-        return DockingPortNode(spec.item_id, spec.identifier, spec.key)
-    if tag == "RelayComponent":
-        return RelayNode(spec.item_id, spec.identifier, spec.key, attrs)
-    if tag == "Controller":
-        return ControllerNode(spec.item_id, spec.identifier, spec.key, attrs)
-    if tag == "XorComponent":
-        return BooleanOperatorNode(spec.item_id, spec.identifier, spec.key, attrs, op="xor")
-    if tag == "AndComponent":
-        return BooleanOperatorNode(spec.item_id, spec.identifier, spec.key, attrs, op="and")
-    if tag == "OrComponent":
-        return BooleanOperatorNode(spec.item_id, spec.identifier, spec.key, attrs, op="or")
-    if tag == "NotComponent":
-        return NotNode(spec.item_id, spec.identifier, spec.key, attrs)
-    if tag == "SignalCheckComponent":
-        return SignalCheckNode(spec.item_id, spec.identifier, spec.key, attrs)
-    if tag == "GreaterComponent":
-        return GreaterNode(spec.item_id, spec.identifier, spec.key, attrs)
-    if tag == "MemoryComponent":
-        return MemoryNode(spec.item_id, spec.identifier, spec.key, attrs)
-    if tag == "OscillatorComponent":
-        return OscillatorNode(spec.item_id, spec.identifier, spec.key, attrs)
-    if tag == "AdderComponent":
-        return ArithmeticNode(spec.item_id, spec.identifier, spec.key, attrs, op="add")
-    if tag == "SubtractComponent":
-        return ArithmeticNode(spec.item_id, spec.identifier, spec.key, attrs, op="sub")
-    if tag == "MultiplyComponent":
-        return ArithmeticNode(spec.item_id, spec.identifier, spec.key, attrs, op="mul")
-    if tag == "DivideComponent":
-        return ArithmeticNode(spec.item_id, spec.identifier, spec.key, attrs, op="div")
-    raise ValueError(f"Unsupported component tag {tag!r}")
+_FACTORIES: dict[str, Callable[[NodeSpec], Node]] = {
+    "Reactor": ReactorNode,
+    "PowerContainer": PowerContainerNode,
+    "DockingPort": DockingPortNode,
+    "Door": DoorNode,
+    "Pump": PumpNode,
+    "WaterDetector": WaterDetectorNode,
+    "MotionSensor": MotionSensorNode,
+    "RelayComponent": RelayNode,
+    "PowerTransfer": PowerTransferNode,
+    "Controller": ControllerNode,
+    "Terminal": TerminalNode,
+    "Steering": SteeringNode,
+    "RegExFindComponent": RegexNode,
+    "DelayComponent": DelayNode,
+    "XorComponent": lambda s: BooleanNode(s, "xor"),
+    "AndComponent": lambda s: BooleanNode(s, "and"),
+    "OrComponent": lambda s: BooleanNode(s, "or"),
+    "NotComponent": NotNode,
+    "SignalCheckComponent": SignalCheckNode,
+    "GreaterComponent": GreaterNode,
+    "EqualsComponent": EqualsNode,
+    "MemoryComponent": MemoryNode,
+    "OscillatorComponent": OscillatorNode,
+    "AdderComponent": lambda s: ArithmeticNode(s, "add"),
+    "SubtractComponent": lambda s: ArithmeticNode(s, "sub"),
+    "MultiplyComponent": lambda s: ArithmeticNode(s, "mul"),
+    "DivideComponent": lambda s: ArithmeticNode(s, "div"),
+}
+
+
+# ---------------------------------------------------------------------------
+# Rooms and the simulator
+# ---------------------------------------------------------------------------
 
 
 @dataclass
-class FrameSample:
-    """Per-frame telemetry snapshot captured by the simulator."""
+class HullState:
+    """Water and pressure in one room."""
 
-    time: float
-    grid_load: float
-    reactor_power: float
-    shore_battery_power: float
-    total_supply: float
-    outpost_draw: float
-    shore_recharge_speed: float
-    shore_charge_pct: float
-    ramp_value: str
-    reactor_target_turbine: float
-    reactor_commanded_turbine: float | None
-    backup_relay_on: bool
-    backup_relay_signals: tuple[str, ...] = field(default_factory=tuple)
-    shore_mode_a: str = ""
-    backup_battery_power: float = 0.0
+    spec: HullSpec
+    water: float = 0.0
+    lethal_pressure: float = 0.0
+
+    @property
+    def volume(self) -> float:
+        """Room volume, width x height."""
+        return float(self.spec.rect[2] * self.spec.rect[3])
+
+    def percentage(self) -> int:
+        """water_% as the detector reports it (`WaterDetector.cs:70-75`)."""
+        if self.water * self.spec.rect[3] <= 1.0:
+            return 0
+        return int(_clamp(math.ceil(self.water * 100.0 - 1e-9), 0, 100))
+
+    def surface(self) -> float:
+        """Y of the water surface."""
+        bottom = self.spec.rect[1] - self.spec.rect[3]
+        return bottom + self.water * self.spec.rect[3]
+
+
+@dataclass
+class SimLog:
+    """Per-frame samples a scenario asked for."""
+
+    times: list[float] = field(default_factory=list)
+    values: dict[str, list[float]] = field(default_factory=dict)
 
 
 class Simulator:
-    """Frame-by-frame (60 fps) Barotrauma wiring & power simulator extracted from XML."""
+    """60 fps simulation of the extracted netlist, power first, then items."""
 
     def __init__(self, source: str | Netlist, *, seed: int | None = 0) -> None:
-        """Build a simulation instance from submarine XML text or a cached `Netlist`.
+        """Build fresh nodes; shuffle the update order once when `seed` is given.
 
         Args:
-            source: Decompressed submarine XML text or `Netlist` from `extract_netlist`.
-            seed: RNG seed used to shuffle component update order once per run, or
-                `None` to preserve exact XML file order (`Item.cs:1574`).
+            source: Submarine XML text or a cached `Netlist`.
+            seed: RNG seed for the update order, or `None` for document order.
         """
         netlist = source if isinstance(source, Netlist) else extract_netlist(source)
+        self.netlist = netlist
         self.seed = seed
+        self.rng = random.Random(seed if seed is not None else 0)
         self.total_time = 0.0
-        self.nodes: dict[int, ComponentNode] = {}
-        self.by_key: dict[str, ComponentNode] = {}
+        self.frame = 0
         self.connections = netlist.connections
-        self._signal_depth = 0
-
+        self.nodes: dict[int, Node] = {}
+        self.by_key: dict[str, Node] = {}
         for spec in netlist.specs:
-            node = _instantiate_node(spec)
+            node = _FACTORIES[spec.comp_tag](spec)
             self.nodes[spec.item_id] = node
-            if spec.key not in self.by_key:
-                self.by_key[spec.key] = node
-
-        backup_batts: list[PowerContainerNode] = []
-        for spec in netlist.backup_battery_specs:
-            bnode = _instantiate_node(spec)
-            if isinstance(bnode, PowerContainerNode):
-                backup_batts.append(bnode)
-        self.backup_batteries: tuple[PowerContainerNode, ...] = tuple(backup_batts)
-
-        self._update_order: list[ComponentNode] = [
-            node for node in self.nodes.values() if node.has_update
-        ]
+            self.by_key.setdefault(spec.key, node)
+        self.hulls: dict[int, HullState] = {
+            h.hull_id: HullState(h) for h in netlist.hulls
+        }
+        self.order: list[Node] = [n for n in self.nodes.values() if n.has_update]
         if seed is not None:
-            rng = random.Random(seed)
-            rng.shuffle(self._update_order)
+            self.rng.shuffle(self.order)
+        for node in self.nodes.values():
+            if isinstance(node, MotionSensorNode):
+                node.timer = self.rng.uniform(0.0, node.interval)
+        self._reactors = self.of_type(ReactorNode)
+        self._doors = self.of_type(DoorNode)
+        self._shore_ports = [
+            node
+            for node in self.of_type(DockingPortNode)
+            if node.item_id in netlist.shore_ports
+        ]
+        self.grid_load = 0.0
+        self.grid_power = 0.0
+        self.shore_supply_kw = 0.0
+        self._depth = 0
+        self.injections: list[tuple[float, Callable[[Simulator], None]]] = []
+        self.on_frame: list[Callable[[Simulator], None]] = []
 
-        self.reactor = self._require_typed("reactor1@-309,-31", ReactorNode)
-        self.dock = self._require_typed("dockinghatch@64,481", DockingPortNode)
-        self.hold_switch = self._require_typed("switch@-112,-57", ControllerNode)
-        self.stealth_relay = self._require_typed("relaycomponent@896,152", RelayNode)
-        self.backup_relay = self._require_typed("relaycomponent@-335,56", RelayNode)
-        self.shore_battery = self._require_typed("shuttlebattery@224,568", PowerContainerNode)
-        self.ramp_memory = self._require_typed("memorycomponent@208,487", MemoryNode)
-        self.shore_and: BooleanOperatorNode | None = self._find_shore_and()
-
-    def _require_typed(self, key: str, cls: type) -> ComponentNode:
-        """Return node by key asserting its expected runtime type."""
+    # -- lookup ---------------------------------------------------------
+    def node(self, key: str) -> Node:
+        """Return the node for an item key."""
         node = self.by_key.get(key)
-        if not isinstance(node, cls):
-            raise ValueError(f"Expected {cls.__name__} at {key}, found {type(node).__name__}")
+        if node is None:
+            raise KeyError(f"No simulated item {key}")
         return node
 
-    def _find_shore_and(self) -> BooleanOperatorNode | None:
-        """Locate Fix A's shore-mode AND (`A`) via dock XOR's outgoing connection."""
-        xor_node = self.by_key.get("xorcomponent@240,454")
-        if xor_node is None:
-            return None
-        for target_id, target_pin in self.connections.get((xor_node.item_id, "signal_out"), ()):
-            candidate = self.nodes.get(target_id)
-            if isinstance(candidate, BooleanOperatorNode) and candidate.op == "and" and target_pin == "signal_in1":
-                return candidate
-        return None
+    def typed[T: Node](self, key: str, cls: type[T]) -> T:
+        """Return the node for `key`, checking its type."""
+        node = self.node(key)
+        if not isinstance(node, cls):
+            raise TypeError(f"{key} is {type(node).__name__}, not {cls.__name__}")
+        return node
 
-    def send_signal(self, source_id: int, pin_name: str, value: str) -> None:
-        """Deliver `value` from `(source_id, pin_name)` to all wired peers (Connection.cs:343-388)."""
-        if self._signal_depth >= MAX_SIGNAL_DEPTH:
+    def of_type[T: Node](self, cls: type[T]) -> list[T]:
+        """Return every node of a type, in document order."""
+        return [n for n in self.nodes.values() if isinstance(n, cls)]
+
+    def fork(self) -> Simulator:
+        """Return an independent copy of the current state (the netlist is shared)."""
+        net = self.netlist
+        memo: dict[int, object] = {id(net): net, id(net.connections): net.connections}
+        for spec in net.specs:
+            memo[id(spec)] = spec
+        for hull in net.hulls:
+            memo[id(hull)] = hull
+        return copy.deepcopy(self, memo)
+
+    # -- signals --------------------------------------------------------
+    def send(self, source_id: int, pin: str, value: str) -> None:
+        """Deliver `value` to every wired peer of `(source_id, pin)` in wire order."""
+        recipients = self.connections.get((source_id, pin))
+        if not recipients or self._depth >= MAX_SIGNAL_DEPTH:
             return
-        recipients = self.connections.get((source_id, pin_name))
-        if not recipients:
-            return
-        self._signal_depth += 1
-        try:
-            for target_id, target_pin in recipients:
-                if target_id == source_id:
+        self._depth += 1
+        nodes = self.nodes
+        for target_id, target_pin in recipients:
+            if target_id != source_id:
+                nodes[target_id].deliver(target_pin, value, self)
+        self._depth -= 1
+
+    def at_random_point(self, action: Callable[[Simulator], None]) -> None:
+        """Run `action` during the next frame at a seeded random place in the update order."""
+        self.injections.append((self.rng.random(), action))
+
+    # -- stepping -------------------------------------------------------
+    def _power(self) -> None:
+        """Resolve the grid: dock supply first, then the reactor (`Powered.cs:15-21`)."""
+        load = self.grid_load
+        docked = any(port.docked for port in self._shore_ports)
+        shore = min(self.shore_supply_kw, load) if docked else 0.0
+        reactor_out = 0.0
+        for reactor in self._reactors:
+            reactor_out += reactor.resolve_power(max(load - shore, 0.0))
+        self.grid_power = shore + reactor_out
+
+    def _water(self) -> None:
+        """Move water through open doors (sea doors have one room)."""
+        for node in self._doors:
+            if node.open_state <= 0.0:
+                continue
+            rooms = [self.hulls[h] for h in node.spec.door_hulls if h in self.hulls]
+            if len(rooms) == 1:
+                room = rooms[0]
+                room.water = min(
+                    1.0, room.water + SEA_FILL_PER_S * node.open_state * DT
+                )
+            elif len(rooms) == 2:
+                a, b = rooms
+                level_a = a.surface()
+                level_b = b.surface()
+                if abs(level_a - level_b) < 1e-6:
                     continue
-                target = self.nodes.get(target_id)
-                if target is not None:
-                    target.receive_signal(target_pin, value, self)
-        finally:
-            self._signal_depth -= 1
+                src, dst = (a, b) if level_a > level_b else (b, a)
+                moved = min(
+                    src.water * src.volume,
+                    ROOM_FLOW_PER_S * node.open_state * DT * src.volume,
+                )
+                src.water -= moved / src.volume
+                dst.water = min(1.0, dst.water + moved / dst.volume)
 
-    def step(
-        self,
-        *,
-        grid_load: float,
-        outpost_live: bool = False,
-        outpost_supply_kw: float | None = None,
-    ) -> FrameSample:
-        """Advance the entire submarine circuit and power grid by one 60 fps frame.
-
-        Args:
-            grid_load: Total submarine electrical load in kW.
-            outpost_live: Whether the docked outpost supplies power (voltage 1.0).
-            outpost_supply_kw: Most the outpost can supply; `None` means no limit. Above
-                it the voltage, and so the charge rate, drops in proportion.
-
-        Returns:
-            `FrameSample` capturing this frame's power and signal state.
-        """
-        assert isinstance(self.reactor, ReactorNode)
-        assert isinstance(self.shore_battery, PowerContainerNode)
-        assert isinstance(self.backup_relay, RelayNode)
-        assert isinstance(self.dock, DockingPortNode)
-        assert isinstance(self.ramp_memory, MemoryNode)
-
-        self.backup_relay.set_state_log.clear()
-
-        # 1. Power grid resolution by PowerPriority (Powered.cs:15-21, 594-641;
-        # PowerContainer.cs:249-312):
-        # Reactor (priority 1) -> Backup Relay (priority 3) -> Shore Battery (priority 5).
-        reactor_out = self.reactor.resolve_power(grid_load)
-        remaining_after_reactor = max(grid_load - reactor_out, 0.0)
-        input_voltage = 1.0 if (self.dock.docked and outpost_live) else 0.0
-        if input_voltage > 0.0 and outpost_supply_kw is not None:
-            input_voltage = min(1.0, outpost_supply_kw / max(self.shore_battery.get_input_draw(), 1e-6))
-
-        # Priority 3: backup batteries feeding through their relay ahead of shore battery.
-        backup_out = 0.0
-        if self.backup_relay.is_on and self.backup_batteries:
-            raw_backup_maxes = [b.max_power_out(DT) for b in self.backup_batteries]
-            sum_backup_max = sum(raw_backup_maxes)
-            relay_scale = (
-                min(1.0, self.backup_relay.max_power / sum_backup_max)
-                if sum_backup_max > 0.0
-                else 0.0
-            )
-            backup_maxes = [m * relay_scale for m in raw_backup_maxes]
-            relay_group_max = sum(backup_maxes)
-            backup_share = (
-                _clamp(remaining_after_reactor / relay_group_max, 0.0, 1.0)
-                if (relay_group_max > 0.0 and remaining_after_reactor > 0.0)
-                else 0.0
-            )
-            for batt, bmax in zip(self.backup_batteries, backup_maxes):
-                supplied, _ = batt.resolve_group_power(backup_share, bmax, 0.0, DT)
-                backup_out += supplied
-        else:
-            for batt in self.backup_batteries:
-                batt.curr_power_output = 0.0
-
-        # Priority 5: shore shuttlebattery directly on the grid.
-        remaining_after_relay = max(remaining_after_reactor - backup_out, 0.0)
-        batt_out, outpost_draw = self.shore_battery.resolve_power(
-            remaining_after_relay,
-            input_voltage,
-            DT,
-        )
-
-        # 2. Component signal updates in file order (seed=None) or per-run shuffled order.
-        for node in self._update_order:
-            if node.is_active:
-                node.update(DT, self)
-
+    def step(self) -> None:
+        """Advance one 60 fps frame."""
+        self._power()
+        injections = sorted(self.injections, key=lambda pair: pair[0])
+        self.injections = []
+        count = len(self.order)
+        slots = [int(frac * (count + 1)) for frac, _ in injections]
+        k = 0
+        for index, node in enumerate(self.order):
+            while k < len(injections) and slots[k] <= index:
+                injections[k][1](self)
+                k += 1
+            node.update(self)
+        while k < len(injections):
+            injections[k][1](self)
+            k += 1
+        self._water()
         self.total_time += DT
-        return FrameSample(
-            time=self.total_time,
-            grid_load=grid_load,
-            reactor_power=reactor_out,
-            shore_battery_power=batt_out,
-            total_supply=reactor_out + batt_out + backup_out,
-            outpost_draw=outpost_draw,
-            shore_recharge_speed=self.shore_battery.recharge_speed,
-            shore_charge_pct=self.shore_battery.charge / self.shore_battery.capacity * 100.0,
-            ramp_value=self.ramp_memory.value,
-            reactor_target_turbine=self.reactor.target_turbine_output,
-            reactor_commanded_turbine=self.reactor.last_commanded_turbine,
-            backup_relay_on=self.backup_relay.is_on,
-            backup_relay_signals=tuple(self.backup_relay.set_state_log),
-            shore_mode_a=self.shore_and.last_output if self.shore_and is not None else "",
-            backup_battery_power=backup_out,
-        )
+        self.frame += 1
+        for hook in self.on_frame:
+            hook(self)
 
-    def run_seconds(
-        self,
-        seconds: float,
-        *,
-        grid_load: float,
-        outpost_live: bool = False,
-        outpost_supply_kw: float | None = None,
-    ) -> list[FrameSample]:
-        """Step the simulator for `seconds` at 60 fps and return all frame samples."""
-        frames = int(round(seconds * FPS))
-        return [
-            self.step(
-                grid_load=grid_load,
-                outpost_live=outpost_live,
-                outpost_supply_kw=outpost_supply_kw,
-            )
-            for _ in range(frames)
-        ]
+    def run(self, seconds: float) -> None:
+        """Step for `seconds` of game time."""
+        for _ in range(int(round(seconds * FPS))):
+            self.step()
+
+    def run_until(self, seconds: float, done: Callable[[Simulator], bool]) -> bool:
+        """Step until `done` holds or `seconds` pass; return whether it held."""
+        for _ in range(int(round(seconds * FPS))):
+            self.step()
+            if done(self):
+                return True
+        return False
 
 
-def run_scenario_undocked(source: str | Netlist, seed: int | None, load_kw: float = 1800.0) -> list[FrameSample]:
-    """Scenario (a): undocked cruising at steady `load_kw`."""
-    sim = Simulator(source, seed=seed)
-    assert isinstance(sim.reactor, ReactorNode)
-    assert isinstance(sim.dock, DockingPortNode)
-    assert isinstance(sim.hold_switch, ControllerNode)
-    assert isinstance(sim.stealth_relay, RelayNode)
-    sim.dock.docked = False
-    sim.hold_switch.state = False
-    sim.stealth_relay.is_on = False
-    sim.reactor.set_steady_state(load_kw)
-    return sim.run_seconds(2.0, grid_load=load_kw, outpost_live=False)
-
-
-def run_scenario_dock_live(source: str | Netlist, seed: int | None, load_kw: float = 1800.0) -> list[FrameSample]:
-    """Scenario (b): settle undocked, then dock at a live outpost with `load_kw`."""
-    sim = Simulator(source, seed=seed)
-    assert isinstance(sim.reactor, ReactorNode)
-    assert isinstance(sim.dock, DockingPortNode)
-    assert isinstance(sim.hold_switch, ControllerNode)
-    assert isinstance(sim.stealth_relay, RelayNode)
-    assert isinstance(sim.backup_relay, RelayNode)
-    sim.dock.docked = False
-    sim.hold_switch.state = False
-    sim.stealth_relay.is_on = False
-    sim.backup_relay.is_on = False
-    sim.reactor.set_steady_state(load_kw)
-    # Settle undocked so ramp memory resets to "0" and shore battery rate is 0 before docking.
-    sim.run_seconds(2.0, grid_load=load_kw, outpost_live=False)
-    sim.dock.docked = True
-    return sim.run_seconds(60.0, grid_load=load_kw, outpost_live=True)
-
-
-def run_scenario_dock_weak(
-    source: str | Netlist,
-    seed: int | None,
-    load_kw: float = 1800.0,
-    outpost_supply_kw: float = 900.0,
-    seconds: float = 100.0,
-) -> tuple[list[FrameSample], list[FrameSample]]:
-    """Scenario (l): dock at an outpost that supplies less than the sub's load, then redock.
-
-    Returns:
-        Frames of the weak dock, and frames after undocking for 5 s and docking at a
-        fully powered outpost.
-    """
-    sim = Simulator(source, seed=seed)
-    assert isinstance(sim.reactor, ReactorNode)
-    assert isinstance(sim.dock, DockingPortNode)
-    assert isinstance(sim.hold_switch, ControllerNode)
-    assert isinstance(sim.stealth_relay, RelayNode)
-    assert isinstance(sim.backup_relay, RelayNode)
-    sim.dock.docked = False
-    sim.hold_switch.state = False
-    sim.stealth_relay.is_on = False
-    sim.backup_relay.is_on = False
-    sim.reactor.set_steady_state(load_kw)
-    sim.run_seconds(2.0, grid_load=load_kw, outpost_live=False)
-    sim.dock.docked = True
-    weak = sim.run_seconds(
-        seconds, grid_load=load_kw, outpost_live=True, outpost_supply_kw=outpost_supply_kw
-    )
-    sim.dock.docked = False
-    sim.run_seconds(5.0, grid_load=load_kw, outpost_live=False)
-    sim.dock.docked = True
-    return weak, sim.run_seconds(2.0, grid_load=load_kw, outpost_live=True)
-
-
-def run_scenario_dock_dead(source: str | Netlist, seed: int | None, load_kw: float = 1800.0) -> list[FrameSample]:
-    """Scenario (c): settle undocked, then dock at a dead (unpowered) outpost."""
-    sim = Simulator(source, seed=seed)
-    assert isinstance(sim.reactor, ReactorNode)
-    assert isinstance(sim.dock, DockingPortNode)
-    assert isinstance(sim.hold_switch, ControllerNode)
-    assert isinstance(sim.stealth_relay, RelayNode)
-    sim.dock.docked = False
-    sim.hold_switch.state = False
-    sim.stealth_relay.is_on = False
-    sim.reactor.set_steady_state(load_kw)
-    sim.run_seconds(2.0, grid_load=load_kw, outpost_live=False)
-    sim.dock.docked = True
-    return sim.run_seconds(40.0, grid_load=load_kw, outpost_live=False)
-
-
-def run_scenario_hold_switch(source: str | Netlist, seed: int | None, load_kw: float = 1800.0) -> list[FrameSample]:
-    """Scenario (d): hold-reactor switch ON while docked at a live outpost."""
-    sim = Simulator(source, seed=seed)
-    assert isinstance(sim.reactor, ReactorNode)
-    assert isinstance(sim.dock, DockingPortNode)
-    assert isinstance(sim.hold_switch, ControllerNode)
-    assert isinstance(sim.stealth_relay, RelayNode)
-    sim.dock.docked = False
-    sim.hold_switch.state = True
-    sim.stealth_relay.is_on = False
-    sim.reactor.set_steady_state(load_kw)
-    sim.run_seconds(2.0, grid_load=load_kw, outpost_live=False)
-    sim.dock.docked = True
-    return sim.run_seconds(55.0, grid_load=load_kw, outpost_live=True)
-
-
-def run_scenario_stealth(source: str | Netlist, seed: int | None, load_kw: float = 1800.0) -> list[FrameSample]:
-    """Scenario (e): stealth mode enabled while undocked."""
-    sim = Simulator(source, seed=seed)
-    assert isinstance(sim.reactor, ReactorNode)
-    assert isinstance(sim.dock, DockingPortNode)
-    assert isinstance(sim.hold_switch, ControllerNode)
-    assert isinstance(sim.stealth_relay, RelayNode)
-    assert isinstance(sim.backup_relay, RelayNode)
-    sim.dock.docked = False
-    sim.hold_switch.state = False
-    sim.stealth_relay.is_on = False
-    sim.backup_relay.is_on = False
-    sim.reactor.set_steady_state(load_kw)
-    sim.run_seconds(1.0, grid_load=load_kw, outpost_live=False)
-    sim.stealth_relay.is_on = True
-    return sim.run_seconds(5.0, grid_load=load_kw, outpost_live=False)
-
-
-def run_scenario_stealth_docked(source: str | Netlist, seed: int | None, load_kw: float = 1800.0) -> list[FrameSample]:
-    """Stealth enabled while docked at a live outpost with hold-reactor switch off."""
-    sim = Simulator(source, seed=seed)
-    assert isinstance(sim.reactor, ReactorNode)
-    assert isinstance(sim.dock, DockingPortNode)
-    assert isinstance(sim.hold_switch, ControllerNode)
-    assert isinstance(sim.stealth_relay, RelayNode)
-    assert isinstance(sim.backup_relay, RelayNode)
-    assert isinstance(sim.ramp_memory, MemoryNode)
-    sim.dock.docked = True
-    sim.hold_switch.state = False
-    sim.stealth_relay.is_on = False
-    sim.backup_relay.is_on = False
-    sim.ramp_memory.value = "100"
-    sim.reactor.set_steady_state(0.0)
-    # Settle docked with shore mode A=1 and OFF holding backup relay off, then enable stealth.
-    sim.run_seconds(1.0, grid_load=load_kw, outpost_live=True)
-    sim.stealth_relay.is_on = True
-    return sim.run_seconds(5.0, grid_load=load_kw, outpost_live=True)
-
-
-def run_scenario_backup_battery(
-    source: str | Netlist,
-    seed: int | None,
-    *,
-    reactor_alive: bool,
-    docked: bool,
-    outpost_live: bool = False,
-    load_kw: float = 1800.0,
-) -> list[FrameSample]:
-    """Scenario (f): check backup battery relay signals under reactor/shore states.
-
-    When testing shore mode (`docked=True, reactor_alive=False`), docks with the
-    reactor running first so shore mode (`A=1`) establishes before reactor power
-    reaches 0 (matching real operation and avoiding frame-0 uninitialised noise).
-    """
-    sim = Simulator(source, seed=seed)
-    assert isinstance(sim.reactor, ReactorNode)
-    assert isinstance(sim.dock, DockingPortNode)
-    assert isinstance(sim.hold_switch, ControllerNode)
-    assert isinstance(sim.stealth_relay, RelayNode)
-    assert isinstance(sim.backup_relay, RelayNode)
-    sim.dock.docked = docked
-    sim.hold_switch.state = False
-    sim.stealth_relay.is_on = False
-
-    if docked and not reactor_alive:
-        # Establish shore mode A=1 with reactor alive, then drop reactor power to 0.
-        sim.reactor.set_steady_state(load_kw)
-        sim.backup_relay.is_on = False
-        sim.run_seconds(0.5, grid_load=load_kw, outpost_live=outpost_live)
-        sim.reactor.set_dead()
-        return sim.run_seconds(1.5, grid_load=load_kw, outpost_live=outpost_live)
-
-    sim.backup_relay.is_on = reactor_alive
-    if reactor_alive:
-        sim.reactor.set_steady_state(load_kw)
-    else:
-        sim.reactor.set_dead()
-    return sim.run_seconds(1.5, grid_load=load_kw, outpost_live=outpost_live)
-
-
-def run_scenario_reactor_breaks(
-    source: str | Netlist,
-    seed: int | None,
-    load_kw: float = 1800.0,
-) -> list[FrameSample]:
-    """Scenario (g): undocked steady cruise, then reactor breaks (condition 0)."""
-    sim = Simulator(source, seed=seed)
-    assert isinstance(sim.reactor, ReactorNode)
-    assert isinstance(sim.dock, DockingPortNode)
-    assert isinstance(sim.hold_switch, ControllerNode)
-    assert isinstance(sim.stealth_relay, RelayNode)
-    assert isinstance(sim.backup_relay, RelayNode)
-    sim.dock.docked = False
-    sim.hold_switch.state = False
-    sim.stealth_relay.is_on = False
-    sim.backup_relay.is_on = False
-    sim.reactor.set_steady_state(load_kw)
-    # Settle undocked while reactor is healthy, then break reactor (condition 0).
-    sim.run_seconds(1.0, grid_load=load_kw, outpost_live=False)
-    sim.reactor.set_broken()
-    return sim.run_seconds(5.0, grid_load=load_kw, outpost_live=False)
-
-
-def run_scenario_outpost_power_loss(
-    source: str | Netlist,
-    seed: int | None,
-    load_kw: float = 1800.0,
-) -> list[FrameSample]:
-    """Scenario (h): docked on live shore power for 70 s, then outpost loses power."""
-    sim = Simulator(source, seed=seed)
-    assert isinstance(sim.reactor, ReactorNode)
-    assert isinstance(sim.dock, DockingPortNode)
-    assert isinstance(sim.hold_switch, ControllerNode)
-    assert isinstance(sim.stealth_relay, RelayNode)
-    assert isinstance(sim.backup_relay, RelayNode)
-    sim.dock.docked = False
-    sim.hold_switch.state = False
-    sim.stealth_relay.is_on = False
-    sim.backup_relay.is_on = False
-    sim.reactor.set_steady_state(load_kw)
-    sim.run_seconds(2.0, grid_load=load_kw, outpost_live=False)
-    sim.dock.docked = True
-    docked_samples = sim.run_seconds(70.0, grid_load=load_kw, outpost_live=True)
-    outage_samples = sim.run_seconds(40.0, grid_load=load_kw, outpost_live=False)
-    return docked_samples + outage_samples
-
-
-def run_scenario_round_start_docked(
-    source: str | Netlist,
-    seed: int | None,
-    load_kw: float = 1800.0,
-    backup_saved_on: bool = False,
-) -> list[FrameSample]:
-    """Scenario (i): round starts docked at a live outpost with reactor power 0.
-
-    The sub file saves the backup relay on; a campaign save may hold it off. Both are run.
-    """
-    sim = Simulator(source, seed=seed)
-    assert isinstance(sim.reactor, ReactorNode)
-    assert isinstance(sim.dock, DockingPortNode)
-    assert isinstance(sim.hold_switch, ControllerNode)
-    assert isinstance(sim.stealth_relay, RelayNode)
-    assert isinstance(sim.backup_relay, RelayNode)
-    assert isinstance(sim.ramp_memory, MemoryNode)
-    sim.dock.docked = True
-    sim.hold_switch.state = False
-    sim.stealth_relay.is_on = False
-    sim.backup_relay.is_on = backup_saved_on
-    sim.ramp_memory.value = "100"
-    sim.reactor.set_steady_state(0.0)
-    return sim.run_seconds(120.5, grid_load=load_kw, outpost_live=True)
-
-
-def run_scenario_dock_reactor_broken(
-    source: str | Netlist,
-    seed: int | None,
-    load_kw: float = 1800.0,
-) -> list[FrameSample]:
-    """Scenario (j): undocked with reactor broken (backups on), then dock at a live outpost."""
-    sim = Simulator(source, seed=seed)
-    assert isinstance(sim.reactor, ReactorNode)
-    assert isinstance(sim.dock, DockingPortNode)
-    assert isinstance(sim.hold_switch, ControllerNode)
-    assert isinstance(sim.stealth_relay, RelayNode)
-    assert isinstance(sim.backup_relay, RelayNode)
-    sim.dock.docked = False
-    sim.hold_switch.state = False
-    sim.stealth_relay.is_on = False
-    sim.backup_relay.is_on = False
-    sim.reactor.set_steady_state(load_kw)
-    # Settle undocked so ramp resets to 0, then break reactor so backups turn on before docking.
-    sim.run_seconds(1.0, grid_load=load_kw, outpost_live=False)
-    sim.reactor.set_broken()
-    sim.run_seconds(2.0, grid_load=load_kw, outpost_live=False)
-    assert sim.backup_relay.is_on, "Backup relay did not turn on while undocked with broken reactor"
-    sim.dock.docked = True
-    return sim.run_seconds(70.0, grid_load=load_kw, outpost_live=True)
-
-
-def run_scenario_undock_after_handoff(
-    source: str | Netlist,
-    seed: int | None,
-    load_kw: float = 1800.0,
-) -> tuple[list[FrameSample], int]:
-    """Scenario (k): dock at a live outpost for 60 s (hold switch off), then undock.
-
-    Returns:
-        Tuple `(samples, undock_frame)` covering the 60 s docked phase followed by
-        15 s undocked recovery, where `undock_frame` is the first frame after undocking.
-    """
-    sim = Simulator(source, seed=seed)
-    assert isinstance(sim.reactor, ReactorNode)
-    assert isinstance(sim.dock, DockingPortNode)
-    assert isinstance(sim.hold_switch, ControllerNode)
-    assert isinstance(sim.stealth_relay, RelayNode)
-    assert isinstance(sim.backup_relay, RelayNode)
-    sim.dock.docked = False
-    sim.hold_switch.state = False
-    sim.stealth_relay.is_on = False
-    sim.backup_relay.is_on = False
-    sim.reactor.set_steady_state(load_kw)
-    # Settle undocked so ramp resets to 0 before docking.
-    sim.run_seconds(2.0, grid_load=load_kw, outpost_live=False)
-    sim.dock.docked = True
-    docked_samples = sim.run_seconds(60.0, grid_load=load_kw, outpost_live=True)
-    undock_frame = len(docked_samples)
-    sim.dock.docked = False
-    undocked_samples = sim.run_seconds(15.0, grid_load=load_kw, outpost_live=False)
-    return docked_samples + undocked_samples, undock_frame
-
-
-def max_consecutive_below(
-    samples: Sequence[FrameSample],
-    ratio_threshold: float,
-) -> float:
-    """Return longest contiguous duration (seconds) where supply < ratio * load."""
-    longest = 0
-    current = 0
-    for s in samples:
-        if s.grid_load > 0.0 and s.total_supply < s.grid_load * ratio_threshold:
-            current += 1
-            if current > longest:
-                longest = current
-        else:
-            current = 0
-    return longest * DT
-
-
-def total_below(
-    samples: Sequence[FrameSample],
-    ratio_threshold: float,
-) -> float:
-    """Return total duration (seconds) where supply < ratio * load."""
-    count = sum(
-        1
-        for s in samples
-        if s.grid_load > 0.0 and s.total_supply < s.grid_load * ratio_threshold
-    )
-    return count * DT
+def seeds(count: int = 40, base: int = 0) -> Iterable[int]:
+    """Return the seeds of `count` shuffled update orders."""
+    return range(base, base + count)

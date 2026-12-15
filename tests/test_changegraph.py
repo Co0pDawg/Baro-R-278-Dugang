@@ -1,4 +1,4 @@
-"""The exact change graph from the base sub to the build: Fixes A-F and nothing else."""
+"""The exact change graph from the base sub to the build: F1-F11 and nothing else."""
 
 from __future__ import annotations
 
@@ -9,101 +9,160 @@ from pathlib import Path
 from tools import changegraph, subfile
 from tools.changegraph import AttrChange, ChangeGraph, CircuitBoxSummary
 
-_FIX_ATTR_CHANGES = (
-    *(
-        AttrChange(f"battery@-301,{y}", "PowerContainer.MaxOutPut", "1300", "2300")
-        for y in (-19, 109, 45)
-    ),
-    *(
-        AttrChange(f"motiondetector@{xy}", "MotionSensor.IgnoreDead", "False", "True")
-        for xy in (
-            "-11,328",
-            "-172,120",
-            "-668,120",
-            "-940,120",
-            "1317,24",
-            "564,120",
-            "948,24",
-        )
-    ),
-    AttrChange("pump@-567,-232", "linked", "", "1424"),
-    AttrChange("relaycomponent@-351,375", "RelayComponent.MaxPower", "1000", "3100"),
-    *(
-        AttrChange(
-            f"supercapacitor@{x},-12", "PowerContainer.RechargeSpeed", "0", "1000"
-        )
-        for x in (592, 672, 752)
-    ),
-)
-
-EXPECTED_CHANGEGRAPH = ChangeGraph(
-    root_attr_changes=(
-        AttrChange("Submarine", "checkval", "321882213", "1268491606"),
-        AttrChange(
-            "Submarine",
-            "requiredcontentpackages",
-            "",
-            "Vanilla, Exosuit Platform - H&H Updated",
-        ),
-    ),
-    added_items=("valve@-415,-160",),
-    removed_items=(),
-    item_attr_changes=_FIX_ATTR_CHANGES,
-    added_connections=(),
-    removed_connections=(),
-    added_links=(
-        ("pump@-567,-232", "valve@-415,-160"),
-        ("valve@-415,-160", "pump@-567,-232"),
-    ),
-    removed_links=(),
-    circuit_boxes=(
-        CircuitBoxSummary(
-            name="Ballast control",
-            position="-216,88",
-            parts=(
-                "addercomponent@-495,-361",
-                "floorcomponent@-400,-344",
-                "memorycomponent@-400,-360",
-                "memorycomponent@-479,-345",
-                "memorycomponent@-495,-345",
-                "multiplycomponent@-400,-377",
-                "multiplycomponent@-479,-361",
-                "subtractcomponent@-432,-345",
-                "subtractcomponent@-432,-377",
-            ),
-            inputs=(("signal_in1", "Velocity Y"), ("signal_in2", "Ballast water %")),
-            outputs=(
-                ("signal_out1", "Ballast pump speed"),
-                ("signal_out2", "Duct blocks"),
-            ),
-        ),
-        CircuitBoxSummary(
-            name="Battery charge rate",
-            position="-216,44",
-            parts=tuple(
-                f"{idf}@{x},{y}"
-                for idf, x in (("memorycomponent", -224), ("subtractcomponent", -207))
-                for y in (103, 71, 87)
-            ),
-            inputs=tuple((f"signal_in{n}", f"Battery {n} charge %") for n in (1, 2, 3)),
-            outputs=tuple((f"signal_out{n}", f"Battery {n} rate") for n in (1, 2, 3)),
-        ),
-    ),
+# The full printed graph of the build: F1-F11 and nothing else. Reviewed line by
+# line against the fix list; regenerate only when a fix changes on purpose.
+EXPECTED_LINES = (
+    "== Submarine attributes changed ==",
+    "  ~ Submarine.checkval: '86503456' -> '855711002'",
+    "  ~ Submarine.description: 'Submarines of the R-278 project is a modernized version of the Dugong submarine. Modernization provides for the replacement and installation of all necessary equipment for more modern, increased carrying capacity, refinement and expansion of internal compartments. The relatively small size of the submarine, increased autonomy and a large number of storage containers make the R-278 Dugong an excellent choice for a close-knit team of 5 people.' -> 'Submarines of the R-278 project is a modernized version of the Dugong submarine. Modernization provides for the replacement and installation of all necessary equipment for more modern, increased carrying capacity, refinement and expansion of internal compartments. The relatively small size of the submarine, increased autonomy and a large number of storage containers make the R-278 Dugang an excellent choice for a close-knit team of 5 people.'",
+    "== Items added ==",
+    "  + andcomponent@-495,-440",
+    "  + andcomponent@-575,-440",
+    "  + delaycomponent@-383,-440",
+    "  + dividecomponent@-415,-440",
+    "  + dividecomponent@-880,-440",
+    "  + dividecomponent@-944,-440",
+    "  + greatercomponent@-559,-440",
+    "  + greatercomponent@16,135",
+    "  + memorycomponent@-32,135",
+    "  + memorycomponent@-543,-440",
+    "  + memorycomponent@-912,-440",
+    "  + memorycomponent@-928,-440",
+    "  + notcomponent@-399,-440",
+    "  + notcomponent@-431,-440",
+    "  + notcomponent@-447,-440",
+    "  + relaycomponent@-463,-440",
+    "  + signalcheckcomponent@-511,-440",
+    "  + signalcheckcomponent@-527,-440",
+    "  + signalcheckcomponent@-591,-440",
+    "  + signalcheckcomponent@-592,136",
+    "  + signalcheckcomponent@-880,-425",
+    "== Items removed ==",
+    "  - equalscomponent@-568,136",
+    "  - equalscomponent@1152,-440",
+    "  - greatercomponent@-896,-409",
+    "  - memorycomponent@-912,152",
+    "  - signalcheckcomponent@-896,-424",
+    "== Non-new item attributes changed ==",
+    "  ~ andcomponent@-479,-440 AndComponent.FalseOutput: '' -> '1'",
+    "  ~ motiondetector@-1115,93 MotionSensor.IgnoreDead: 'False' -> 'True'",
+    "  ~ motiondetector@-1347,-128 MotionSensor.IgnoreDead: 'False' -> 'True'",
+    "  ~ motiondetector@-275,-192 MotionSensor.IgnoreDead: 'False' -> 'True'",
+    "  ~ motiondetector@1069,-192 MotionSensor.IgnoreDead: 'False' -> 'True'",
+    "  ~ motiondetector@1173,96 MotionSensor.IgnoreDead: 'False' -> 'True'",
+    "  ~ motiondetector@1397,96 MotionSensor.IgnoreDead: 'False' -> 'True'",
+    "  ~ motiondetector@141,-192 MotionSensor.IgnoreDead: 'False' -> 'True'",
+    "  ~ motiondetector@205,128 MotionSensor.IgnoreDead: 'False' -> 'True'",
+    "  ~ motiondetector@333,-128 MotionSensor.IgnoreDead: 'False' -> 'True'",
+    "  ~ motiondetector@5,352 MotionSensor.IgnoreDead: 'False' -> 'True'",
+    "  ~ motiondetector@53,96 MotionSensor.IgnoreDead: 'False' -> 'True'",
+    "  ~ motiondetector@805,96 MotionSensor.IgnoreDead: 'False' -> 'True'",
+    "  ~ motiondetector@861,-192 MotionSensor.IgnoreDead: 'False' -> 'True'",
+    "  ~ signalcheckcomponent@-432,120 SignalCheckComponent.Output: 'The airlock settings have been reset. Enter the command again if you see that the airlock is not working correctly' -> 'The airlock settings have been reset.'",
+    "  ~ signalcheckcomponent@-560,-136 SignalCheckComponent.Output: '' -> '40'",
+    "== Connections removed ==",
+    "  - andcomponent@-479,-440.signal_out <-> reactor1@-880,-214.set_fissionrate",
+    "  - andcomponent@1057,-421.signal_out <-> equalscomponent@1152,-440.signal_in2",
+    "  - delaycomponent@-352,408.signal_out <-> relaycomponent@-144,376.toggle",
+    "  - delaycomponent@-352,408.signal_out <-> relaycomponent@-336,408.toggle",
+    "  - delaycomponent@-352,408.signal_out <-> relaycomponent@-368,408.toggle",
+    "  - dividecomponent@-896,-440.signal_in1 <-> greatercomponent@-896,-409.signal_out",
+    "  - dividecomponent@-896,-440.signal_in2 <-> reactor1@-880,-214.fuel_out",
+    "  - door@-236,352.toggle <-> relaycomponent@-160,399.signal_out1",
+    "  - equalscomponent@1152,-440.signal_in1 <-> signalcheckcomponent@1136,-440.signal_out",
+    "  - equalscomponent@1152,-440.signal_out <-> relaycomponent@1168,-425.signal_in1",
+    "  - greatercomponent@-896,-409.signal_in1 <-> reactor1@-880,-214.load_value_out",
+    "  - greatercomponent@-896,-409.signal_in2 <-> reactor1@-880,-214.power_value_out",
+    "  - greatercomponent@-896,-409.signal_out <-> signalcheckcomponent@-896,-424.signal_in",
+    "  - hatch@912,-399.toggle <-> relaycomponent@1168,-425.signal_out1",
+    "  - lever@-494,-322.signal_out <-> relaycomponent@-864,-425.set_state",
+    "  - reactor1@-880,-214.fuel_out <-> signalcheckcomponent@-896,-424.set_output",
+    "  - relaycomponent@-144,376.signal_out1 <-> relaycomponent@-384,392.set_state",
+    "  - relaycomponent@-144,376.signal_out1 <-> relaycomponent@-384,408.set_state",
+    "  - relaycomponent@-144,376.toggle <-> relaycomponent@-448,136.signal_out2",
+    "  - relaycomponent@-176,400.toggle <-> relaycomponent@-448,136.signal_out2",
+    "  - relaycomponent@-224,392.toggle <-> relaycomponent@-448,136.signal_out1",
+    "  - relaycomponent@-224,408.toggle <-> relaycomponent@-448,136.signal_out1",
+    "  - relaycomponent@-320,392.toggle <-> relaycomponent@-448,136.signal_out1",
+    "  - relaycomponent@-336,376.toggle <-> relaycomponent@-448,136.signal_out2",
+    "  - relaycomponent@-336,408.toggle <-> relaycomponent@-448,136.signal_out1",
+    "  - relaycomponent@-368,408.toggle <-> relaycomponent@-448,136.signal_out1",
+    "  - relaycomponent@-448,136.signal_out2 <-> relaycomponent@-80,376.toggle",
+    "  - relaycomponent@-864,-425.signal_in1 <-> signalcheckcomponent@-896,-424.signal_out",
+    "== Connections added ==",
+    "  + andcomponent@-479,-440.signal_out <-> andcomponent@-495,-440.signal_in2",
+    "  + andcomponent@-479,-440.signal_out <-> notcomponent@-431,-440.signal_in",
+    "  + andcomponent@-479,-440.signal_out <-> relaycomponent@-463,-440.signal_in1",
+    "  + andcomponent@-479,-440.signal_out <-> signalcheckcomponent@-527,-440.signal_in",
+    "  + andcomponent@-495,-440.signal_in1 <-> lever@-494,-322.signal_out",
+    "  + andcomponent@-495,-440.signal_in2 <-> notcomponent@-447,-440.signal_out",
+    "  + andcomponent@-495,-440.signal_out <-> relaycomponent@-864,-425.set_state",
+    "  + andcomponent@-575,-440.signal_in1 <-> notcomponent@-399,-440.signal_out",
+    "  + andcomponent@-575,-440.signal_in2 <-> notcomponent@-431,-440.signal_out",
+    "  + andcomponent@-575,-440.signal_out <-> delaycomponent@-383,-440.signal_in",
+    "  + andcomponent@1057,-421.signal_out <-> equalscomponent@1152,-424.signal_in2",
+    "  + delaycomponent@-352,408.signal_out <-> relaycomponent@-144,376.set_state",
+    "  + delaycomponent@-352,408.signal_out <-> relaycomponent@-336,408.set_state",
+    "  + delaycomponent@-352,408.signal_out <-> relaycomponent@-368,408.set_state",
+    "  + delaycomponent@-383,-440.signal_out <-> signalcheckcomponent@-591,-440.signal_in",
+    "  + dividecomponent@-415,-440.signal_in1 <-> junctionbox@1303,62.load_value_out",
+    "  + dividecomponent@-415,-440.signal_in2 <-> memorycomponent@-543,-440.signal_out",
+    "  + dividecomponent@-415,-440.signal_out <-> greatercomponent@-559,-440.signal_in2",
+    "  + dividecomponent@-880,-440.signal_in1 <-> reactor1@-880,-214.load_value_out",
+    "  + dividecomponent@-880,-440.signal_in2 <-> memorycomponent@-912,-440.signal_out",
+    "  + dividecomponent@-880,-440.signal_out <-> dividecomponent@-896,-440.signal_in1",
+    "  + dividecomponent@-880,-440.signal_out <-> relaycomponent@-864,-425.signal_in1",
+    "  + dividecomponent@-896,-440.signal_in2 <-> dividecomponent@-944,-440.signal_out",
+    "  + dividecomponent@-944,-440.signal_in1 <-> reactor1@-880,-214.fuel_out",
+    "  + dividecomponent@-944,-440.signal_in2 <-> memorycomponent@-928,-440.signal_out",
+    "  + door@-236,352.set_state <-> relaycomponent@-160,399.signal_out2",
+    "  + greatercomponent@-559,-440.signal_in1 <-> junctionbox@1303,62.power_value_out",
+    "  + greatercomponent@-559,-440.signal_out <-> notcomponent@-399,-440.signal_in",
+    "  + greatercomponent@16,135.signal_in1 <-> memorycomponent@-32,135.signal_out",
+    "  + greatercomponent@16,135.signal_in2 <-> smallpump@-356,197.condition_out",
+    "  + greatercomponent@16,135.signal_out <-> orcomponent@-160,135.signal_in2",
+    "  + notcomponent@-415,375.signal_out <-> relaycomponent@-160,399.signal_in2",
+    "  + notcomponent@-447,-440.signal_in <-> relaycomponent@-463,-440.state_out",
+    "  + notcomponent@-48,400.signal_out <-> relaycomponent@-384,392.set_state",
+    "  + notcomponent@-48,400.signal_out <-> relaycomponent@-384,408.set_state",
+    "  + orcomponent@1136,-122.signal_in1 <-> waterdetector@965,-98.signal_out",
+    "  + orcomponent@257,-440.signal_in1 <-> waterdetector@-1433,-291.high_pressure",
+    "  + orcomponent@513,-440.signal_in1 <-> waterdetector@1168,-385.high_pressure",
+    "  + reactor1@-880,-214.fuel_out <-> signalcheckcomponent@-880,-425.signal_in",
+    "  + reactor1@-880,-214.set_fissionrate <-> signalcheckcomponent@-511,-440.signal_out",
+    "  + reactor1@-880,-214.set_turbineoutput <-> signalcheckcomponent@-511,-440.signal_out",
+    "  + relaycomponent@-144,376.set_state <-> relaycomponent@-448,136.signal_out2",
+    "  + relaycomponent@-176,400.set_state <-> relaycomponent@-448,136.signal_out1",
+    "  + relaycomponent@-224,392.set_state <-> signalcheckcomponent@-592,136.signal_out",
+    "  + relaycomponent@-224,408.set_state <-> relaycomponent@-448,136.signal_out1",
+    "  + relaycomponent@-320,392.set_state <-> signalcheckcomponent@-592,136.signal_out",
+    "  + relaycomponent@-336,376.set_state <-> relaycomponent@-448,136.signal_out1",
+    "  + relaycomponent@-336,408.set_state <-> relaycomponent@-448,136.signal_out1",
+    "  + relaycomponent@-368,408.set_state <-> relaycomponent@-448,136.signal_out1",
+    "  + relaycomponent@-448,136.signal_out2 <-> signalcheckcomponent@-592,136.signal_in",
+    "  + relaycomponent@-463,-440.set_state <-> signalcheckcomponent@-527,-440.signal_out",
+    "  + relaycomponent@-463,-440.set_state <-> signalcheckcomponent@-591,-440.signal_out",
+    "  + relaycomponent@-463,-440.signal_out1 <-> signalcheckcomponent@-511,-440.signal_in",
+    "  + relaycomponent@-80,376.set_state <-> signalcheckcomponent@-592,136.signal_out",
+    "  + relaycomponent@-864,-425.signal_in2 <-> signalcheckcomponent@-880,-425.signal_out",
+    "== Linked entities removed ==",
+    "== Linked entities added ==",
+    "== Circuit boxes ==",
 )
 
 
 def test_exact_changegraph(base_xml: str, built_xml: str) -> None:
     """Any extra, missing or altered item, attribute, wire or link fails."""
     actual = changegraph.compute_changegraph(base_xml, built_xml)
-    assert actual == EXPECTED_CHANGEGRAPH
+    assert tuple(changegraph.format_changegraph(actual).split("\n")) == EXPECTED_LINES
 
 
-def test_no_wire_or_connection_changes(base_xml: str, built_xml: str) -> None:
-    """The build adds and removes no wire and no pin connection."""
+def test_no_links_or_circuit_boxes(base_xml: str, built_xml: str) -> None:
+    """The build adds no linked entities and no circuit boxes (b2 packs boxes)."""
     actual = changegraph.compute_changegraph(base_xml, built_xml)
-    assert actual.added_connections == ()
-    assert actual.removed_connections == ()
-    assert not any(item.split("@")[0].endswith("wire") for item in actual.added_items)
+    assert actual.added_links == ()
+    assert actual.removed_links == ()
+    assert actual.circuit_boxes == ()
 
 
 def test_format_changegraph_renders_every_section() -> None:
@@ -164,7 +223,7 @@ def test_main_prints_the_base_to_build_graph(
     base_xml: str, built_xml: str, tmp_path: Path
 ) -> None:
     """With no arguments, or the two subs as files, `main` prints the graph."""
-    expected = changegraph.format_changegraph(EXPECTED_CHANGEGRAPH) + "\n"
+    expected = "\n".join(EXPECTED_LINES) + "\n"
     assert _run_main([]) == (0, expected, "")
     before, after = tmp_path / "before.xml", tmp_path / "after.sub"
     before.write_bytes(base_xml.encode("utf-8"))
