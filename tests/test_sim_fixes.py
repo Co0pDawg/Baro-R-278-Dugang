@@ -1,5 +1,6 @@
-"""F1-F9 in the circuit simulator: each scenario passes on the build in 40 shuffled
-update orders and fails on the base sub (in at least one of 4 orders)."""
+"""F1-F9 in the circuit simulator: each scenario passes on the build in every
+shuffled update order (8 by default, `DUGANG_SEEDS` to change) and fails on the base
+sub (in at least one of 4 orders)."""
 
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ LOADS = (600, 1500, 2400, 3000)
 # (34/50) caps output near 2190 kW (0.73). That cell is held to "no meltdown, under
 # 70" only.
 INFEASIBLE = ((80, 3000),)
+GATED_SENSOR = "motiondetector@205,128"
 
 
 def _check(pool: Executor, fn: sc.Case, cases: Iterable[tuple[object, ...]]) -> None:
@@ -68,8 +70,13 @@ def test_f2_docked_supply_levels(pool: Executor) -> None:
 
 
 def test_f2_silent_junction_box_releases_the_hold(pool: Executor) -> None:
-    """F2: a broken or overloaded dock junction box cannot leave the reactor held off."""
+    """F2: a broken dock junction box cannot leave the reactor held off."""
     assert sc.run_cases(pool, sc.hold_silent_box, "built", [()]) == []
+
+
+def test_f2_docked_hold_on_manual(pool: Executor) -> None:
+    """F2: on manual control the docked hold works and its release stays silent."""
+    assert sc.run_cases(pool, sc.hold_manual_docked, "built", [()]) == []
 
 
 @pytest.mark.parametrize("case", [sc.hold_undocked, sc.hold_switch_off, sc.hold_manual])
@@ -122,6 +129,22 @@ def test_f6_pump_failure_enters_emergency(pool: Executor) -> None:
     _check(pool, sc.pump_failure, [(0.0, True), (10.0, True), (11.0, False)])
 
 
+def test_f4_f5_reset_during_emergency(pool: Executor) -> None:
+    """F4/F5: a reset typed while in emergency never leaves both doors open."""
+    times = CYCLE_SECONDS[::2]
+    _check(
+        pool,
+        sc.airlock_reset_in_emergency,
+        [("idle", (1.0,)), ("out", times), ("back", times)],
+    )
+
+
+def test_f6_pump_breaks_mid_cycle(pool: Executor) -> None:
+    """F6: a pump that breaks during a cycle leaves the buttons working the doors."""
+    times = CYCLE_SECONDS[::2]
+    _check(pool, sc.pump_breaks_mid_cycle, [("out", times), ("back", times)])
+
+
 def test_f7_lower_hatch(pool: Executor) -> None:
     """F7: undocking closes the hatch before the dock opens; redocking reopens it."""
     _check(pool, sc.lower_hatch_undock, [()])
@@ -169,6 +192,30 @@ def test_f8_every_dry_room_raises_both_alarms(pool: Executor, built_xml: str) ->
 
 def test_f9_corpses_do_not_hold_doors(pool: Executor, built_xml: str) -> None:
     """F9: every motion-sensor door closes with only a moving corpse in range."""
-    pairs = sc.sensor_doors(sim.extract_netlist(built_xml))
-    assert len(pairs) >= 10
+    net = sim.extract_netlist(built_xml)
+    pairs = sc.sensor_doors(net)
+    sensors = [spec.key for spec in net.specs if spec.comp_tag == "MotionSensor"]
+    assert len(sensors) == 13
+    # The last sensor's door also needs relay@256,136, so it is simulated below.
+    assert set(sensors) - {s for s, _ in pairs} == {GATED_SENSOR}
     _check(pool, sc.corpse_at_door, pairs)
+
+
+def test_f9_gated_sensor_ignores_corpses(pool: Executor) -> None:
+    """F9: the one sensor behind a relay also lets its hatch close on a corpse."""
+    _check(pool, sc.corpse_at_door, [(GATED_SENSOR, "hatchwbuttons@80,144")])
+
+
+def test_scenarios_leave_out_only_the_terminal_readouts() -> None:
+    """The simulator skips no part a scenario depends on, except the parts that
+    write the terminal's status text, which sends nothing on."""
+    readouts = {"concatcomponent", "roundcomponent", "engine", "outpostoxygenerator"}
+    for targets, allowed in (
+        ((sc.REACTOR,), set()),
+        ((sc.LOWER_HATCH, sc.LOWER_DOCK), set()),
+        ((sc.FLOOD_END, sc.PRESSURE_END), set()),
+        (sc.CAPACITORS, readouts),
+        (sc.AIRLOCK_TARGETS, readouts),
+    ):
+        skipped = {key.split("@")[0] for key in sc.netlist("built", targets).unmodelled}
+        assert skipped == allowed, targets

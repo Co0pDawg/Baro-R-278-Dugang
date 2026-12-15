@@ -21,7 +21,8 @@ identifier and rect, never by ID, and every part keeps its ID and attributes.
   outside end to the box centre (or between two box centres) and hidden.
 
 Box XML follows a game-saved box (`Content/Items/Assemblies/DockingHatchDelayed.xml`)
-and the game source: components load before wires (`CircuitBox.cs:170-193`),
+and the game source: the game loads a box's children in file order (`CircuitBox.cs:170-193`),
+so every `<Component>` comes before the `<Wire>`s that name it,
 `backingitemid` is a `slot,index` pair in the box's own container, and a pin
 wire inside the box has no backing item. The Dugang's own links carry no `i`:
 an end without `i` takes the wire's first free end as its item loads, in file
@@ -47,6 +48,7 @@ from tools.xmltext import (
     build_wire_index,
     detect_newline,
     find_one,
+    format_nodes,
     insert_items_before_closing,
     iter_item_blocks,
     remove_block_span,
@@ -581,9 +583,8 @@ def _plan_pins(
             plan.in_sources.setdefault(pin, []).append(source)
         if len(keys) > 1 and targets is not None:
             shareable = all(
-                by_id[_pin_id(blocks, key, spec.name)[0]].identifier
-                in SHAREABLE_SOURCES
-                for key in keys
+                by_id[source[0]].identifier in SHAREABLE_SOURCES
+                for source in plan.in_sources[pin]
             ) or all(
                 by_id[t[0]].identifier in SHAREABLE_TARGETS
                 and t[1] in SHAREABLE_TARGET_PINS
@@ -1084,7 +1085,7 @@ def apply(text: str) -> str:
         if path[0] != a or path[-1] != b:
             raise XmlEditError(f"Wire #{kept_wid}: route moved an end")
         new_text = set_wire_nodes(wires_by_id[kept_wid].text, path)
-        new_tokens = new_text.split('nodes="', 1)[1].split('"', 1)[0].split(";")
+        new_tokens = format_nodes(path).split(";")
         for (_, _, _, end_token), at in ((route_ends[0], 0), (route_ends[1], -2)):
             joined = ";".join(new_tokens[at : at + 2 or None])
             if end_token is not None and joined != end_token:

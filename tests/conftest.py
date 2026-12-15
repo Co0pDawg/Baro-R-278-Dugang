@@ -45,7 +45,7 @@ def built_xml() -> str:
 
 
 @pytest.fixture(scope="session")
-def unboxed_xml(game_dir: Path, base_xml: str) -> str:
+def unboxed_xml(base_xml: str) -> str:
     """Return the build with `circuit_boxes` skipped: every logic fix, no boxes."""
     return build.build_xml(base_xml, skip=("circuit_boxes",))
 

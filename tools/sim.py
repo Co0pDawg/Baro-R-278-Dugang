@@ -9,6 +9,9 @@ water in a room, who stands at a motion sensor) are scenario inputs.
 Simplifications, each named where it is modelled:
 - the grid is the reactor plus the dock supply, resolved before the item
   updates each frame; the saved-off relay#397 batteries are not modelled;
+- the dock supply is used before the reactor's, while the game shares the load
+  by source priority;
+- the reactor's built-in automatic control (AutoTemp) is not modelled;
 - a door toggle never hits its cooldown (the presser is the last user,
   `Door.cs:865`);
 - water moves between a door's two rooms, or in from the sea through a door
@@ -201,6 +204,7 @@ class Netlist:
     connections: Mapping[tuple[int, str], tuple[tuple[int, str], ...]]
     hulls: tuple[HullSpec, ...]
     shore_ports: frozenset[int] = frozenset()
+    unmodelled: frozenset[str] = frozenset()  # kept items with no simulated component
 
 
 def _signal_order(
@@ -342,6 +346,7 @@ def extract_netlist(
 
     specs: list[NodeSpec] = []
     sim_ids: set[int] = set()
+    unmodelled: set[str] = set()
     for iid in order:
         if iid not in kept:
             continue
@@ -376,6 +381,8 @@ def extract_netlist(
             )
             sim_ids.add(iid)
             break
+        else:
+            unmodelled.add(item_key(elem))
 
     wire_order = _signal_order(root, flat.boxes)
     pending: dict[tuple[int, str], list[tuple[tuple[int, ...], int, str]]] = {}
@@ -400,6 +407,7 @@ def extract_netlist(
         connections=connections,
         hulls=hulls,
         shore_ports=frozenset(p for p in shore_ports if p in sim_ids),
+        unmodelled=frozenset(unmodelled),
     )
 
 
@@ -1111,7 +1119,7 @@ class MotionSensorNode(Node):
 class PowerTransferNode(Node):
     """Junction box: grid power and load every frame (`PowerTransfer.cs:220-248`).
 
-    A broken or overloaded box sends neither value; set `silent` to model that.
+    A broken box sends neither value; set `silent` to model that.
     """
 
     silent = False
@@ -1456,10 +1464,19 @@ class Simulator:
 
     # -- signals --------------------------------------------------------
     def send(self, source_id: int, pin: str, value: str) -> None:
-        """Deliver `value` to every wired peer of `(source_id, pin)` in wire order."""
+        """Deliver `value` to every wired peer of `(source_id, pin)` in wire order.
+
+        Raises:
+            RecursionError: If one signal passes through `MAX_SIGNAL_DEPTH` parts,
+                which means a wiring loop the simulator cannot follow.
+        """
         recipients = self.connections.get((source_id, pin))
-        if not recipients or self._depth >= MAX_SIGNAL_DEPTH:
+        if not recipients:
             return
+        if self._depth >= MAX_SIGNAL_DEPTH:
+            raise RecursionError(
+                f"signal loop: {MAX_SIGNAL_DEPTH} parts deep at #{source_id}.{pin}"
+            )
         self._depth += 1
         nodes = self.nodes
         for target_id, target_pin in recipients:
@@ -1473,7 +1490,10 @@ class Simulator:
 
     # -- stepping -------------------------------------------------------
     def _power(self) -> None:
-        """Resolve the grid: dock supply first, then the reactor (`Powered.cs:15-21`)."""
+        """Resolve the grid: the dock supplies first, then the reactor fills the rest.
+
+        A simplification: see the module docstring.
+        """
         load = self.grid_load
         docked = any(port.docked for port in self._shore_ports)
         shore = min(self.shore_supply_kw, load) if docked else 0.0

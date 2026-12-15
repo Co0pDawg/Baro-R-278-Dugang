@@ -12,6 +12,7 @@ This repo holds my copy, brought up to date for the current game. It isn't publi
 ## Install
 
 Copy the `R-278 #Dugang` folder into `Barotrauma/LocalMods/` and enable it. It needs no other mod.
+A campaign saves its own copy of the sub, so one already under way keeps the old version.
 
 ## Changes
 
@@ -19,7 +20,8 @@ See [CHANGELOG.md](CHANGELOG.md) for the details.
 
 - **Reactor:** automatic control now matches the load smoothly, so it no longer overheats with two or more fuel rods.
 - **Docked:** the "stops power generation when docked" switch really stops the reactor. If the dock supplies under
-  80 % of the load for 5 seconds, the reactor starts again and keeps running until you undock.
+  80 % of the load for 5 seconds, the reactor starts again and keeps running until you undock or turn the switch off.
+  Batteries that are switched on count as supply, so they run down first.
 - **Airlock:** the reset command and emergency mode work from any point in a cycle, and a broken pump switches the
   airlock to emergency mode.
 - **Lower hatch:** closes before the port undocks.
@@ -42,11 +44,13 @@ See [CHANGELOG.md](CHANGELOG.md) for the details.
 
 ## Good to know
 
-- One 80-power fuel rod carries about 2,190 kW. Load more fuel for heavier use.
+- One 80-power fuel rod carries up to about 2,700 kW. Ask it for more and the output drops instead, to about 2,190 kW
+  at a 3,000 kW load, so load more fuel for heavier use.
 - Going straight from a cold reactor to about 3,000 kW can start a small reactor fire while it warms up, as it did
   before.
 - Switching the airlock to emergency mode while it is flooded and the outer door is shut opens the inner door at once,
-  so the airlock's water comes in. This is deliberate: with a broken pump nobody could get out otherwise.
+  so the airlock's water comes in. A pump that breaks while the airlock is flooded does the same by itself. This is
+  deliberate: with a broken pump nobody could get out otherwise.
 - The weapons charge slider is overridden by the alarm lever; use the terminal command `Weapons charge rate <value>`.
 
 ## Tools

@@ -1,8 +1,5 @@
-"""`check.py` rules on the R-278 Dugang: mod items, valve links and each rule family.
-
-The sub has no circuit box and no linked sub yet (b2 packs the boxes), so the
-circuit-box and drone cases of the sister repo are not ported here.
-"""
+"""`check.py` rules on the R-278 Dugang: mod items, valve links, circuit boxes and
+each other rule family. The sub has no linked sub, so no test covers those."""
 
 from __future__ import annotations
 
@@ -17,6 +14,7 @@ from tools import build, check
 from tools.xmltext import find_one, iter_item_blocks
 
 RESET_RELAY = ("relaycomponent", (-448, 136, 16, 16))
+DOCK_BOX = ("circuitbox", (39, 273, 32, 32))  # "Upper dock"
 
 
 def _mod_sub(required: str) -> str:
@@ -157,6 +155,95 @@ def test_rule_family_fires_on_built_sub(
     mutant = _edit_item(built_xml, item, old, new)
     failures, _ = check.check_xml(mutant, prefabs=prefabs)
     assert message in failures, failures
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        (
+            'contained="498,',
+            'contained="9999,',
+            "<Wire id='6'> backing wire #505 ends on missing entity #9999",
+        ),
+        (
+            'contained="498,',
+            'contained="498;497,',
+            "component container slot 0 has stack size 2 > 1",
+        ),
+        (
+            'contained="505;507;508,',
+            'contained="505;507;508,,',
+            "wire container has 11 slots > 10",
+        ),
+        ('<Component id="0" ', "<Component ", "<Component> missing id attribute"),
+        ('<Component id="1" ', '<Component id="0" ', "duplicate <Component id='0'>"),
+        (
+            'position="-180,320" backingitemid="0,0"',
+            'position="-180,320" backingitemid="0"',
+            "<Component id='0'> invalid backingitemid='0'",
+        ),
+        (
+            'position="-180,320" backingitemid="0,0"',
+            'position="-180,320" backingitemid="1,0"',
+            "contained component #498 has no <Component> entry",
+        ),
+        (
+            '<From name="signal_out" target="4" />',
+            '<From name="signal_in" target="4" />',
+            "<Wire id='7'> <From name='signal_in' target='4'> does not name an "
+            "existing output pin on #495",
+        ),
+        (
+            '<To name="signal_in2" target="1" />',
+            '<To name="signal_out" target="1" />',
+            "<Wire id='7'> <To name='signal_out' target='1'> does not name an "
+            "existing input pin on #497",
+        ),
+        (
+            '<Wire id="0" backingitemid=""',
+            '<Wire id="0" backingitemid="0,5"',
+            "<Wire id='0'> touches box I/O pin but has backingitemid='0,5'",
+        ),
+        (
+            '<Wire id="7" backingitemid="0,1"',
+            '<Wire id="7" backingitemid="0,0"',
+            "duplicate wire backingitemid='0,0'",
+        ),
+        (
+            '<Wire id="7" backingitemid="0,1"',
+            '<Wire id="7" backingitemid=""',
+            "contained wire #507 has no <Wire> entry",
+        ),
+        (
+            '<To name="signal_in2" target="1" />',
+            '<To name="signal_in2" target="0" />',
+            "<Wire id='7'> backing wire #507 links [(495, 'signal_out'), "
+            "(497, 'signal_in2')] != expected [(495, 'signal_out'), "
+            "(498, 'signal_in2')]",
+        ),
+        (
+            '<To name="signal_out3" target="" />',
+            '<To name="signal_out4" target="" />',
+            "box pin 'signal_out3' has outside wire(s) but no inside <Wire>",
+        ),
+        (
+            '<link w="502" i="1" />',
+            "",
+            "box pin 'signal_in1' has inside <Wire>(s) but no outside wire",
+        ),
+    ],
+)
+def test_circuit_box_rules_fire_on_built_sub(
+    built_xml: str,
+    prefabs: dict[str, dict[str, object]],
+    old: str,
+    new: str,
+    message: str,
+) -> None:
+    """One edit to a real circuit box makes each box rule report its message."""
+    mutant = _edit_item(built_xml, DOCK_BOX, old, new)
+    failures, _ = check.check_xml(mutant, prefabs=prefabs)
+    assert f"circuitbox #3040 (Upper dock): {message}" in failures, failures
 
 
 def test_new_wires_stay_under_maxwires(

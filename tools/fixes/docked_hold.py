@@ -13,8 +13,9 @@ Now and#2694 sends "0" while holding and "1" otherwise (FalseOutput "" -> "1"):
 - fallback: while holding, unless grid power (jb#1765) is above 80% of the load,
   5 s without it turn the latch relay off until the hold ends (undocked or
   switch#2695 off), which turns it back on. A NOT with ContinuousOutput sends
-  "1" when no reading arrives, so a broken or overloaded box, which sends no
-  power or load value (`PowerTransfer.cs`), also releases the hold.
+  "1" when no reading arrives, so a broken box, which sends no power or load
+  value (`PowerTransfer.cs`), also releases the hold. An overloaded box keeps
+  sending both until it breaks.
 """
 
 from __future__ import annotations

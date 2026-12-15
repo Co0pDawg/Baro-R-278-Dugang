@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from tools import sim
 
 
@@ -111,6 +113,34 @@ def test_dock_locks_after_a_delay_and_undocks_at_once() -> None:
     assert dock.docked
     dock.receive("set_state", "0", s)
     assert not dock.docked
+
+
+def test_signal_loop_raises() -> None:
+    """A loop of parts that pass a signal on at once raises instead of dropping it."""
+    relay = 'IsOn="True"'
+    xml = _sub(
+        _item(
+            1,
+            "relaycomponent",
+            "RelayComponent",
+            relay,
+            '<input name="signal_in1"><link w="8" /></input>'
+            '<output name="signal_out1"><link w="9" /></output>',
+        ),
+        _item(
+            2,
+            "relaycomponent",
+            "RelayComponent",
+            relay,
+            '<input name="signal_in1"><link w="9" /></input>'
+            '<output name="signal_out1"><link w="8" /></output>',
+        ),
+        _wire(8),
+        _wire(9),
+    )
+    s = sim.Simulator(xml, seed=None)
+    with pytest.raises(RecursionError, match="signal loop: 64 parts deep"):
+        s.nodes[1].receive("signal_in1", "1", s)
 
 
 def test_fork_is_independent() -> None:

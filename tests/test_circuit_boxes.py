@@ -295,8 +295,8 @@ def test_wires_touching_a_box_are_hidden_right_angle_paths(
 
 
 def test_loose_parts_stay_loose(built_xml: str) -> None:
-    """The OR on the power-relay toggles stays loose, and no wifi part next to
-    a gun, light or camera and no power relay is boxed."""
+    """The OR on the power-relay toggles, the 16 wifi parts beside the devices they
+    serve and every power relay stay out of the boxes."""
     blocks = iter_item_blocks(built_xml)
     boxed = set().union(
         *(
@@ -306,6 +306,8 @@ def test_loose_parts_stay_loose(built_xml: str) -> None:
     )
     loose_or = find_one(blocks, identifier="orcomponent", xy=(-816, -120))
     assert loose_or.item_id not in boxed
+    wifi = [b.item_id in boxed for b in blocks if b.identifier == "wificomponent"]
+    assert (wifi.count(False), wifi.count(True)) == (16, 24)
     for block in blocks:
         if block.item_id in boxed:
             assert block.identifier != "relaycomponent" or not any(

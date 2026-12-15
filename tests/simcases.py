@@ -17,7 +17,7 @@ from tools import build, sim, subfile
 
 
 def _seed_count() -> int:
-    """`DUGANG_SEEDS` seeds for the built sub (default 8; the full check uses 40)."""
+    """`DUGANG_SEEDS` seeds for the built sub (default 8; `DUGANG_SEEDS=40` is the full check)."""
     raw = os.environ.get("DUGANG_SEEDS", "").strip()
     return int(raw) if raw.isdigit() and int(raw) > 0 else 8
 
@@ -308,6 +308,27 @@ def hold_manual(label: str, seed: int) -> str | None:
     return None
 
 
+def hold_manual_docked(label: str, seed: int) -> str | None:
+    """Lever on manual, docked: the hold still keeps the reactor at 0; once the dock
+    supply fails and the hold lets go, no automatic signal reaches the reactor."""
+    s = _hold_sim(label, seed, lever=False)
+    _dock(s, True, 1.0)
+    s.run(20)
+    reactor = s.typed(REACTOR, sim.ReactorNode)
+    relay = s.typed(REACTOR_RELAY, sim.RelayNode)
+    if reactor.target_fission > 0 or reactor.target_turbine > 0:
+        return "docked on manual: reactor not held at 0"
+    if relay.is_on:
+        return "docked on manual: automatic control on"
+    _dock(s, True, 0.0)
+    s.run(10)
+    reactor.record = True
+    s.run(20)
+    if relay.is_on or reactor.commands:
+        return f"after release on manual: {len(reactor.commands)} commands"
+    return None
+
+
 # ---------------------------------------------------------------------------
 # F3: weapons charge rate
 # ---------------------------------------------------------------------------
@@ -546,6 +567,69 @@ def pump_failure(
     if relay.is_on:
         return "emergency kept after repair"
     return None
+
+
+def _reset_in_emergency(s: sim.Simulator) -> str | None:
+    """Enter emergency, reset, leave it: never both doors open longer than one
+    door's move, and after one more reset the airlock cycles out and back."""
+    watch = _BothOpen()
+    s.on_frame.append(watch)
+    lever = s.typed(EMERGENCY_LEVER, sim.ControllerNode)
+    s.at_random_point(lever.press)
+    s.run(3)
+    _reset(s)
+    s.run(5)
+    limit = _door_move_s(s) + 2 * sim.DT
+    if watch.longest > limit:
+        return f"both doors open {watch.longest:.2f} s > {limit:.2f} s"
+    s.at_random_point(lever.press)
+    s.run(3)
+    result = _after_reset(s, False)
+    return None if result is None else f"after emergency: {result}"
+
+
+def airlock_reset_in_emergency(
+    label: str, seed: int, direction: str, times: tuple[float, ...]
+) -> str | None:
+    """Emergency at each of `times` seconds into a cycle, with a reset during it."""
+    s = _airlock(label, seed)
+    _start(s, direction)
+    return _sweep(s, times, lambda fork, _t: _reset_in_emergency(fork))
+
+
+def _pump_breaks(s: sim.Simulator) -> str | None:
+    """The pump breaks, the buttons still swap the doors, and after a repair and a
+    reset the airlock cycles out and back."""
+    watch = _BothOpen()
+    s.on_frame.append(watch)
+    pump = s.typed(PUMP, sim.PumpNode)
+    pump.condition = 0.0
+    s.run(8)
+    outer, inner, _ = _parts(s)
+    for _ in range(2):
+        before = outer.is_open
+        _press(s)
+        s.run(8)
+        if outer.is_open == before:
+            return "broken pump: the button did not move the outer door"
+        if outer.is_open == inner.is_open:
+            return f"broken pump: both doors open={outer.is_open}"
+    limit = _door_move_s(s) + 2 * sim.DT
+    if watch.longest > limit:
+        return f"both doors open {watch.longest:.2f} s > {limit:.2f} s"
+    pump.condition = 100.0
+    s.run(3)
+    result = _after_reset(s, False)
+    return None if result is None else f"after repair: {result}"
+
+
+def pump_breaks_mid_cycle(
+    label: str, seed: int, direction: str, times: tuple[float, ...]
+) -> str | None:
+    """The pump breaks at each of `times` seconds into a cycle."""
+    s = _airlock(label, seed)
+    _start(s, direction)
+    return _sweep(s, times, lambda fork, _t: _pump_breaks(fork))
 
 
 # ---------------------------------------------------------------------------

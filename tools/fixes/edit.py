@@ -203,7 +203,14 @@ class SubEdit:
 
     # -- items ------------------------------------------------------------
     def remove_item(self, item_id: int) -> None:
-        """Remove an item and every wire on its pins."""
+        """Remove a base item and every base wire on its pins.
+
+        Raises:
+            XmlEditError: If this session added the item or a wire on it, since
+                only the base wires' other ends are known here.
+        """
+        if item_id in self.new_ids:
+            raise XmlEditError(f"item #{item_id} was added by this fix")
         elem = self.elem(item_id)
         panel = elem.find("ConnectionPanel")
         if panel is not None:
@@ -212,6 +219,8 @@ class SubEdit:
                     continue
                 for link in node.findall("link"):
                     wid = int(link.get("w") or "0")
+                    if wid in self.new_ids:
+                        raise XmlEditError(f"item #{item_id} has new wire #{wid}")
                     for other, pin, _tag in self.wire_ends.get(wid, []):
                         if (
                             other.item_id != item_id
