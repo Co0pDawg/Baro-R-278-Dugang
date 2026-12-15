@@ -203,13 +203,24 @@ class Netlist:
     shore_ports: frozenset[int] = frozenset()
 
 
-def _signal_order(root: ET.Element) -> dict[tuple[int, str, int, str], int]:
-    """Map each loose signal wire to its index among its source pin's links.
+def _signal_order(
+    root: ET.Element,
+    boxes: Iterable[circuitbox.ParsedCircuitBox] = (),
+) -> dict[tuple[int, str, int, str], tuple[int, ...]]:
+    """Rank each flattened signal edge by the order its source sends along it.
 
     `Connection.SendSignal` walks a pin's wires in their saved order
-    (`Connection.cs`, `foreach (var wire in wires)`).
+    (`Connection.cs`, `foreach (var wire in wires)`), so a loose wire ranks by
+    its index among its source pin's links. A path through circuit boxes ranks
+    by the tuple of indexes along it: a box input pin hands the signal to its
+    inside `<Wire>`s in saved order, and a boxed part's pin sends along its
+    backing wires (its panel links) before its wires to the box output node.
+    `Connection.SendSignal` sends on the pin's wires before its circuit-box
+    connections (`Connection.cs:347-363`). Without boxes every rank is the
+    one-element tuple of the link index.
     """
-    ends: dict[str, list[tuple[int, str, int]]] = {}
+    ends: dict[str, list[tuple[int, str, int, str]]] = {}
+    link_count: dict[tuple[int, str], int] = {}
     for elem in root:
         if elem.tag != "Item" or elem.get("ID") is None:
             continue
@@ -220,17 +231,55 @@ def _signal_order(root: ET.Element) -> dict[tuple[int, str, int, str], int]:
         for pin in panel:
             if pin.tag not in ("input", "output"):
                 continue
-            for index, link in enumerate(pin.findall("link")):
+            name = pin.get("name") or ""
+            links = pin.findall("link")
+            link_count[(iid, name)] = len(links)
+            for index, link in enumerate(links):
                 wid = link.get("w")
                 if wid is not None:
-                    ends.setdefault(wid, []).append((iid, pin.get("name") or "", index))
-    order: dict[tuple[int, str, int, str], int] = {}
+                    ends.setdefault(wid, []).append((iid, name, index, pin.tag))
+    hops: dict[tuple[int, str], list[tuple[int, tuple[int, str]]]] = {}
     for pair in ends.values():
         if len(pair) != 2:
             continue
-        (a, pa, ia), (b, pb, ib) = pair
-        order[(a, pa, b, pb)] = ia
-        order[(b, pb, a, pa)] = ib
+        (a, pa, ia, ka), (b, pb, ib, kb) = pair
+        if not (ka == "input" and kb == "output"):
+            hops.setdefault((a, pa), []).append((ia, (b, pb)))
+        if not (ka == "output" and kb == "input"):
+            hops.setdefault((b, pb), []).append((ib, (a, pa)))
+    box_ids: set[int] = set()
+    for box in boxes:
+        box_ids.add(box.box_id)
+        comps = box.component_by_cb_id()
+        for index, bw in enumerate(box.wires):
+            src = comps.get(bw.from_target)
+            dst = comps.get(bw.to_target)
+            if bw.from_target == "" and dst is not None and dst.item_id is not None:
+                hops.setdefault((box.box_id, bw.from_name), []).append(
+                    (index, (dst.item_id, bw.to_name))
+                )
+            elif bw.to_target == "" and src is not None and src.item_id is not None:
+                pin_key = (src.item_id, bw.from_name)
+                hops.setdefault(pin_key, []).append(
+                    (link_count.get(pin_key, 0) + index, (box.box_id, bw.to_name))
+                )
+    order: dict[tuple[int, str, int, str], tuple[int, ...]] = {}
+    for start in list(hops):
+        if start[0] in box_ids:
+            continue
+        stack: list[tuple[tuple[int, str], tuple[int, ...], frozenset[tuple[int, str]]]]
+        stack = [(start, (), frozenset({start}))]
+        while stack:
+            cur, rank, seen = stack.pop()
+            for index, nxt in hops.get(cur, ()):
+                path = (*rank, index)
+                if nxt[0] in box_ids:
+                    if nxt not in seen:
+                        stack.append((nxt, path, seen | {nxt}))
+                    continue
+                key = (start[0], start[1], nxt[0], nxt[1])
+                if key not in order or path < order[key]:
+                    order[key] = path
     return order
 
 
@@ -328,11 +377,11 @@ def extract_netlist(
             sim_ids.add(iid)
             break
 
-    wire_order = _signal_order(root)
-    pending: dict[tuple[int, str], list[tuple[int, int, str]]] = {}
+    wire_order = _signal_order(root, flat.boxes)
+    pending: dict[tuple[int, str], list[tuple[tuple[int, ...], int, str]]] = {}
     for src, src_pin, dst, dst_pin in flat.signal_edges:
         if src in sim_ids and dst in sim_ids:
-            rank = wire_order.get((src, src_pin, dst, dst_pin), 1 << 20)
+            rank = wire_order.get((src, src_pin, dst, dst_pin), (1 << 20,))
             pending.setdefault((src, src_pin), []).append((rank, dst, dst_pin))
     connections = {
         k: tuple((d, p) for _r, d, p in sorted(v)) for k, v in pending.items()

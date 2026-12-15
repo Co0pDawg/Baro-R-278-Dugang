@@ -101,7 +101,7 @@ def _edit_item(
     )
 
 
-_OUT1_LAST = '<link w="2997" />'
+_OUT1_LAST = '<link w="2997" i="0" />'
 
 
 @pytest.mark.parametrize(
@@ -128,14 +128,20 @@ _OUT1_LAST = '<link w="2997" />'
         (
             RESET_RELAY,
             _OUT1_LAST,
-            _OUT1_LAST + '\r\n        <link w="2998" />',
+            _OUT1_LAST + '\r\n        <link w="2998" i="0" />',
             "pin #2749 relaycomponent.signal_out1 has 6 wires > maxwires 5",
         ),
         (
             RESET_RELAY,
-            '\r\n        <link w="3000" />',
+            '\r\n        <link w="3000" i="0" />',
             "",
-            "wire #3000 (wire) has 1 end(s) (loose)",
+            "wire #3000 (wire) has 1 end(s) (contained)",
+        ),
+        (
+            ("orcomponent", (-816, -120, 16, 16)),
+            '\r\n        <link w="2673" />',
+            "",
+            "wire #2673 (bluewire) has 1 end(s) (loose)",
         ),
     ],
 )
@@ -187,8 +193,8 @@ def test_main_prints_ok_for_the_built_sub(
     code, out = _run_main([str(build.OUTPUT_SUB_PATH)], prefabs)
     assert code == 0
     assert out == (
-        f"OK {build.OUTPUT_SUB_PATH} (entities=2988, items=1883, wires=851, "
-        "spare_wires=0, unknown_skipped=0, mod_items=0, circuit_boxes=0; "
+        f"OK {build.OUTPUT_SUB_PATH} (entities=2956, items=1851, wires=800, "
+        "spare_wires=0, unknown_skipped=0, mod_items=0, circuit_boxes=19; "
         "linked_subs=0 (entities=0, items=0, wires=0, unknown_skipped=0, "
         "mod_items=0))\n"
     )

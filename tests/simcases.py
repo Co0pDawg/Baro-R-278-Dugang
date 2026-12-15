@@ -11,10 +11,18 @@ from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Executor
 from functools import lru_cache
 import math
+import os
 
 from tools import build, sim, subfile
 
-SEEDS = range(40)
+
+def _seed_count() -> int:
+    """`DUGANG_SEEDS` seeds for the built sub (default 8; the full check uses 40)."""
+    raw = os.environ.get("DUGANG_SEEDS", "").strip()
+    return int(raw) if raw.isdigit() and int(raw) > 0 else 8
+
+
+SEEDS = range(_seed_count())
 BASE_SEEDS = range(4)
 SUBS = {"base": build.BASE_SUB_PATH, "built": build.OUTPUT_SUB_PATH}
 

@@ -22,11 +22,11 @@ def _overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool
     return ax < bx + bw and bx < ax + aw and ay - ah < by and by - bh < ay
 
 
-def test_new_parts_sit_in_the_hidden_strip_without_overlap(built_xml: str) -> None:
+def test_new_parts_sit_in_the_hidden_strip_without_overlap(unboxed_xml: str) -> None:
     """Each new part is hidden, in the same hull (or none) as the nearest hidden
-    base part, and overlaps no item."""
-    blocks = _blocks(built_xml)
-    edit = SubEdit(built_xml)
+    base part, and overlaps no item (before the circuit boxes pack them)."""
+    blocks = _blocks(unboxed_xml)
+    edit = SubEdit(unboxed_xml)
     new_parts = [
         b for b in blocks if b.item_id > BASE_MAX_ID and b.elem.find("Wire") is None
     ]
@@ -53,9 +53,10 @@ def test_new_parts_sit_in_the_hidden_strip_without_overlap(built_xml: str) -> No
         assert clashes == [], (part.identifier, part.rect, clashes)
 
 
-def test_new_wires_are_hidden_right_angle_paths(built_xml: str) -> None:
-    """New wires use a logic-wire colour, are hidden and run only along the axes."""
-    for block in _blocks(built_xml):
+def test_new_wires_are_hidden_right_angle_paths(unboxed_xml: str) -> None:
+    """New wires use a logic-wire colour, are hidden and run only along the axes
+    (before the circuit boxes; `test_circuit_boxes` checks the wires after)."""
+    for block in _blocks(unboxed_xml):
         wire = block.elem.find("Wire")
         if block.item_id <= BASE_MAX_ID or wire is None:
             continue

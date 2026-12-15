@@ -84,13 +84,17 @@ def test_line_endings_and_bom_state_kept(base_xml: str, built_xml: str) -> None:
     """The built XML keeps CRLF line endings everywhere and the base's BOM state."""
     assert built_xml.startswith("\ufeff") == base_xml.startswith("\ufeff")
     assert "\n" not in built_xml.replace("\r\n", "")
-    assert built_xml.count("\r\n") == base_xml.count("\r\n") + 412
+    assert built_xml.count("\r\n") == base_xml.count("\r\n") + 3602
 
 
-def test_existing_ids_kept_and_new_ids_allocated(base_xml: str, built_xml: str) -> None:
-    """Every kept base entity keeps its ID; new parts and wires get 2946 upward."""
+def test_existing_ids_kept_and_new_ids_allocated(
+    base_xml: str, unboxed_xml: str, built_xml: str
+) -> None:
+    """Every kept base entity keeps its ID; the logic fixes' new parts and wires
+    get 2946 upward, and the circuit boxes the IDs after those, while packing
+    the boxes removes only wires."""
     base_ids = _top_level_ids(base_xml)
-    built_ids = _top_level_ids(built_xml)
+    built_ids = _top_level_ids(unboxed_xml)
     assert len(base_ids) == 2945
     removed = {k for k in base_ids if k not in built_ids}
     assert {
@@ -107,7 +111,16 @@ def test_existing_ids_kept_and_new_ids_allocated(base_xml: str, built_xml: str) 
             assert built_ids[entity_id] == (tag, identifier, rect)
     new = sorted(int(k) for k in built_ids if k not in base_ids)
     assert new == list(range(2946, 2946 + len(new)))
-    assert new[-1] < 65531
+    boxed_ids = _top_level_ids(built_xml)
+    unboxed_only = {k for k in built_ids if k not in boxed_ids}
+    assert unboxed_only
+    assert all(built_ids[k][1].endswith("wire") for k in unboxed_only)
+    for entity_id in built_ids.keys() - unboxed_only:
+        assert boxed_ids[entity_id] == built_ids[entity_id]
+    boxes = sorted(int(k) for k in boxed_ids if k not in built_ids)
+    assert boxes == list(range(new[-1] + 1, new[-1] + 20))
+    assert {boxed_ids[str(k)][1] for k in boxes} == {"circuitbox"}
+    assert boxes[-1] < 65531
 
 
 @pytest.mark.usefixtures("game_dir")
@@ -162,7 +175,7 @@ def test_build_main_writes_checked_sub(
     assert out.read_bytes() == build.OUTPUT_SUB_PATH.read_bytes()
     digest = hashlib.sha256(out.read_bytes()).hexdigest()
     assert stdout.getvalue() == (
-        f"OK built {out} sha256={digest} items=1883 wires=851 "
+        f"OK built {out} sha256={digest} items=1851 wires=800 "
         "unknown_skipped=0 mod_items=0\n"
     )
 
@@ -181,8 +194,8 @@ def test_check_passes_on_built_sub(
     """`check_xml` passes on the build."""
     failures, stats = check.check_xml(built_xml, prefabs=prefabs)
     assert failures == []
-    assert stats["items"] == 1883
-    assert stats["wires"] == 851
+    assert stats["items"] == 1851
+    assert stats["wires"] == 800
     assert stats["mod_items"] == 0
     assert stats["unknown_prefab_items"] == 0
     assert stats["linked_subs"] == 0

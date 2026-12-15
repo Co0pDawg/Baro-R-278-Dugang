@@ -1,16 +1,18 @@
-"""The exact change graph from the base sub to the build: F1-F11 and nothing else."""
+"""The exact change graph from the base sub to the build: F1-F11, then the boxes."""
 
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 from pathlib import Path
 
 from tools import changegraph, subfile
 from tools.changegraph import AttrChange, ChangeGraph, CircuitBoxSummary
 
-# The full printed graph of the build: F1-F11 and nothing else. Reviewed line by
-# line against the fix list; regenerate only when a fix changes on purpose.
+# The full printed graph of the build with `circuit_boxes` skipped: F1-F11 and
+# nothing else. Reviewed line by line against the fix list; regenerate only when
+# a fix changes on purpose.
 EXPECTED_LINES = (
     "== Submarine attributes changed ==",
     "  ~ Submarine.checkval: '86503456' -> '855711002'",
@@ -151,18 +153,62 @@ EXPECTED_LINES = (
 )
 
 
-def test_exact_changegraph(base_xml: str, built_xml: str) -> None:
-    """Any extra, missing or altered item, attribute, wire or link fails."""
-    actual = changegraph.compute_changegraph(base_xml, built_xml)
+BOX_NAMES = {
+    "Airlock control": "-36,205",
+    "Airlock pump": "8,0",
+    "Alarm state": "599,-200",
+    "Battery gauge": "-1088,16",
+    "Engine status": "-1392,-176",
+    "Fire alarm": "327,-200",
+    "Flood alarm": "287,-312",
+    "Fore alarm sensors": "287,-200",
+    "Guns and camera selector": "-928,-64",
+    "Lower dock": "895,-264",
+    "Oxygen status": "935,-280",
+    "Pressure alarm": "327,-312",
+    "Reactor control": "-248,-272",
+    "Reactor lamps": "167,-232",
+    "Reactor readouts": "-248,-312",
+    "Searchlight and reactor emergency": "207,-200",
+    "Sirens": "-1088,-24",
+    "Terminal": "-888,-64",
+    "Upper dock": "39,273",
+}
+
+
+def test_exact_changegraph(base_xml: str, unboxed_xml: str) -> None:
+    """The logic fixes: any extra, missing or altered item, attribute, wire or
+    link fails."""
+    actual = changegraph.compute_changegraph(base_xml, unboxed_xml)
     assert tuple(changegraph.format_changegraph(actual).split("\n")) == EXPECTED_LINES
 
 
-def test_no_links_or_circuit_boxes(base_xml: str, built_xml: str) -> None:
-    """The build adds no linked entities and no circuit boxes (b2 packs boxes)."""
+def test_boxes_change_only_checkval_and_the_box_list(
+    base_xml: str, unboxed_xml: str, built_xml: str
+) -> None:
+    """Packing the boxes leaves every item, attribute and flattened connection of
+    the logic fixes as it was; only `checkval` and the box list differ."""
+    unboxed = changegraph.compute_changegraph(base_xml, unboxed_xml)
+    boxed = changegraph.compute_changegraph(base_xml, built_xml)
+    assert [c.attr for c in boxed.root_attr_changes] == [
+        c.attr for c in unboxed.root_attr_changes
+    ]
+    assert unboxed.circuit_boxes == ()
+    assert (
+        dataclasses.replace(
+            boxed, root_attr_changes=unboxed.root_attr_changes, circuit_boxes=()
+        )
+        == unboxed
+    )
+
+
+def test_no_links_and_nineteen_named_boxes(base_xml: str, built_xml: str) -> None:
+    """The build adds no linked entities, and the 19 boxes sit where planned."""
     actual = changegraph.compute_changegraph(base_xml, built_xml)
     assert actual.added_links == ()
     assert actual.removed_links == ()
-    assert actual.circuit_boxes == ()
+    assert {box.name: box.position for box in actual.circuit_boxes} == BOX_NAMES
+    assert len(actual.circuit_boxes) == len(BOX_NAMES)
 
 
 def test_format_changegraph_renders_every_section() -> None:
@@ -223,7 +269,9 @@ def test_main_prints_the_base_to_build_graph(
     base_xml: str, built_xml: str, tmp_path: Path
 ) -> None:
     """With no arguments, or the two subs as files, `main` prints the graph."""
-    expected = "\n".join(EXPECTED_LINES) + "\n"
+    graph = changegraph.compute_changegraph(base_xml, built_xml)
+    expected = changegraph.format_changegraph(graph) + "\n"
+    assert "== Circuit boxes ==\n  * Airlock control @-36,205 (41 parts)\n" in expected
     assert _run_main([]) == (0, expected, "")
     before, after = tmp_path / "before.xml", tmp_path / "after.sub"
     before.write_bytes(base_xml.encode("utf-8"))

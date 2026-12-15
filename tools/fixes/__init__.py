@@ -9,6 +9,7 @@ from tools.fixes import (
     airlock_pump_failure,
     airlock_reset,
     alarm_gaps,
+    circuit_boxes,
     description,
     docked_hold,
     lower_hatch,
@@ -32,6 +33,7 @@ ALL_FIXES: tuple[tuple[str, Callable[[str], str]], ...] = tuple(
         motion_sensors,
         unused_parts,
         description,
+        circuit_boxes,
     )
 )
 
